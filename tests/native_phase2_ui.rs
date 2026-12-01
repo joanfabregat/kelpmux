@@ -341,6 +341,7 @@ fn recovery_and_sound_settings_are_actionable_and_small_screen_help_scrolls() {
         argv: vec![],
         closed_at: Some(2),
         reason: "Closed".into(),
+        created_at: None,
     });
     ws.apply(&Action::Recovery).unwrap();
     assert_eq!(

@@ -312,9 +312,10 @@ impl Index {
     /// conversation is unknown ([`correlate`]), by `unknown`'s index.
     /// Codex's candidates are the date folders' transcripts; Claude Code's
     /// those of the folders named after the terminal's folder or one inside
-    /// it, modified between [`DAYS`] days ago and the terminal's close (plus
-    /// [`MATCH_SLACK`]): more than [`PER_PROJECT`] of them and the terminal
-    /// is left unmatched, since its candidate could not be unique.
+    /// it, modified between [`DAYS`] days ago (or the terminal's opening
+    /// less [`MATCH_SLACK`], if later and known) and the terminal's close
+    /// (plus [`MATCH_SLACK`]): more than [`PER_PROJECT`] of them and the
+    /// terminal is left unmatched, since its candidate could not be unique.
     fn matches(
         &mut self,
         roots: &Roots,
@@ -355,6 +356,7 @@ impl Index {
             };
             let prefix = normalize(&terminal.cwd.to_string_lossy());
             let until = terminal.closed_at.saturating_add(MATCH_SLACK);
+            let from = since.max(terminal.opened());
             let mut paths = Vec::new();
             for (name, dir) in &dirs {
                 let name = normalize(name);
@@ -365,7 +367,7 @@ impl Index {
                     if file.ends_with(".jsonl")
                         && self
                             .modified(&path)
-                            .is_some_and(|modified| modified >= since && modified <= until)
+                            .is_some_and(|modified| modified >= from && modified <= until)
                     {
                         paths.push(path);
                     }
@@ -733,6 +735,17 @@ struct Unknown {
     kind: &'static str,
     cwd: PathBuf,
     closed_at: u64,
+    /// When the terminal opened; absent in records from before bridge
+    /// API minor 12.
+    created_at: Option<u64>,
+}
+impl Unknown {
+    /// The earliest a conversation of this terminal can have started: its
+    /// opening less [`MATCH_SLACK`], or unbounded for older records.
+    fn opened(&self) -> u64 {
+        self.created_at
+            .map_or(0, |created| created.saturating_sub(MATCH_SLACK))
+    }
 }
 
 /// A closed entry that ran Claude Code or Codex, hosted no known
@@ -745,6 +758,7 @@ fn unknown_of(entry: &Value, known: &[Conversation]) -> Option<Unknown> {
     Some(Unknown {
         kind: kind(&entry["kind"])?,
         closed_at: entry["closed_at"].as_u64()?,
+        created_at: entry["created_at"].as_u64(),
         cwd: cwd.is_absolute().then_some(cwd)?,
     })
 }
@@ -753,10 +767,12 @@ fn unknown_of(entry: &Value, known: &[Conversation]) -> Option<Unknown> {
 /// index) when exactly one can be its conversation: the same tool, not a
 /// subagent's, not hosted by another terminal or a live pane (`linked`),
 /// its folder the terminal's or inside it, first active no later than the
-/// close and last active no later than [`MATCH_SLACK`] after it. A
+/// close and last active no later than [`MATCH_SLACK`] after it. When the
+/// record holds the terminal's opening time, the transcript must also
+/// start (and so end) no earlier than [`MATCH_SLACK`] before it. A
 /// transcript that is also a candidate of another unknown terminal is
-/// linked to neither. The records hold no opening time, so an older
-/// conversation in the same folder makes the terminal ambiguous: it is
+/// linked to neither. Older records hold no opening time, so an older
+/// conversation in the same folder makes such a terminal ambiguous: it is
 /// then left unmatched rather than guessed.
 fn correlate(
     terminals: &[Option<Unknown>],
@@ -793,6 +809,8 @@ fn correlate(
                         && inside(found.meta.cwd.as_deref(), &t.cwd)
                         && found.modified <= t.closed_at.saturating_add(MATCH_SLACK)
                         && found.meta.first.is_none_or(|first| first <= t.closed_at)
+                        && found.modified >= t.opened()
+                        && found.meta.first.is_none_or(|first| first >= t.opened())
                 })
                 .collect()
         })
@@ -1615,7 +1633,58 @@ mod tests {
             kind,
             cwd: cwd.into(),
             closed_at,
+            created_at: None,
         })
+    }
+    fn opened(kind: &'static str, cwd: &str, created_at: u64, closed_at: u64) -> Option<Unknown> {
+        Some(Unknown {
+            created_at: Some(created_at),
+            ..terminal(kind, cwd, closed_at)?
+        })
+    }
+
+    #[test]
+    fn the_opening_time_bounds_unknown_terminals_from_below() {
+        let none = HashSet::new();
+        let (open, close) = (9_000, 10_000);
+        let older = candidate("codex", "older", "/w", 1_000, 2_000);
+        let newer = candidate("codex", "newer", "/w", open + 10, close);
+        // Without an opening time (older records), an older conversation in
+        // the same folder still makes the terminal ambiguous.
+        let pool = vec![older.clone(), newer.clone()];
+        assert!(correlate(&[terminal("codex", "/w", close)], &pool, &none).is_empty());
+        // With it, the older conversation is no candidate: the newer links.
+        assert_eq!(
+            correlate(&[opened("codex", "/w", open, close)], &pool, &none),
+            HashMap::from([(0, 1)])
+        );
+        // A conversation started before the opening (less the slack) is not
+        // linked, even alone; one started within the slack still is.
+        let early = vec![candidate(
+            "codex",
+            "early",
+            "/w",
+            open - MATCH_SLACK - 1,
+            close,
+        )];
+        assert!(correlate(&[opened("codex", "/w", open, close)], &early, &none).is_empty());
+        assert_eq!(
+            correlate(&[terminal("codex", "/w", close)], &early, &none),
+            HashMap::from([(0, 0)])
+        );
+        let slack = vec![candidate("codex", "slack", "/w", open - MATCH_SLACK, close)];
+        assert_eq!(
+            correlate(&[opened("codex", "/w", open, close)], &slack, &none),
+            HashMap::from([(0, 0)])
+        );
+    }
+
+    #[test]
+    fn unknown_of_reads_the_opening_time_when_present() {
+        let mut entry = json!({"cwd": "/w", "kind": "codex", "closed_at": 100});
+        assert_eq!(unknown_of(&entry, &[]), terminal("codex", "/w", 100));
+        entry["created_at"] = json!(40);
+        assert_eq!(unknown_of(&entry, &[]), opened("codex", "/w", 40, 100));
     }
 
     #[test]

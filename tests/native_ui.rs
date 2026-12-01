@@ -5124,6 +5124,7 @@ fn session_tables_select_rows_and_use_explicit_action_buttons() {
             argv: vec![],
             closed_at: Some(kelpmux::now()),
             reason: "Closed".into(),
+            created_at: None,
         })
         .collect();
     for (action, kind) in [
@@ -5245,6 +5246,7 @@ fn closed_restore_popup_offers_only_relevant_actions_and_cancel_preserves_histor
                 argv: argv.clone(),
                 closed_at: Some(kelpmux::now()),
                 reason: "Closed".into(),
+                created_at: None,
             });
             ws.apply(&Action::Recovery).unwrap();
             let list = frame(&ws);

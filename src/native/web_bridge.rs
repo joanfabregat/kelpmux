@@ -98,8 +98,10 @@ pub const API_VERSION: u64 = 3;
 /// `archive_list`, `archive_status` and `archive_test` operations
 /// (`archive`, `removal`, ADR 0006): checks, listings and the test answer
 /// from threads of their own, and archive, restore and delete run as
-/// detached `kelpmux project` jobs that outlive the connection.
-pub const API_MINOR: u64 = 11;
+/// detached `kelpmux project` jobs that outlive the connection. Minor 12:
+/// closed entries carry `created_at`, the terminal's opening time in unix
+/// seconds; History uses it to bound matching.
+pub const API_MINOR: u64 = 12;
 /// Largest accepted `Web` request, in bytes of JSON.
 const REQUEST_LIMIT: usize = 65536;
 /// Largest request identifier a browser can represent exactly.
@@ -1690,6 +1692,7 @@ mod tests {
             argv: argv.iter().map(|a| (*a).into()).collect(),
             closed_at: Some(1),
             reason: "Closed".into(),
+            created_at: None,
         }
         .into()
     }

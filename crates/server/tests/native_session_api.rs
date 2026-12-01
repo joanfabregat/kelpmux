@@ -737,6 +737,7 @@ fn a_leased_but_unsubscribed_pane_keeps_its_size() {
 fn closed_sessions_list_and_restore_by_record() {
     let daemon = Daemon::start();
     let mut peer = daemon.peer();
+    let before = kelpserver::now();
     peer.send(Request::SessionEvents { enabled: true });
     let pane = peer.spawn("prog-1", &[]);
     peer.lease(pane);
@@ -782,6 +783,9 @@ fn closed_sessions_list_and_restore_by_record() {
         .expect("record is listed");
     assert_eq!(listed.record.argv, ["sleep", "300"]);
     assert_eq!(listed.record.reason, "Closed");
+    // The record keeps when the pane was opened.
+    let created = listed.record.created_at.expect("the opening time");
+    assert!(before <= created && created <= listed.record.closed_at.unwrap());
     assert_eq!(listed.rerun.as_deref(), Some("'sleep' '300'"));
     assert!(listed.resume.is_none());
 

@@ -21,6 +21,7 @@ fn excludes_empty_shells_and_preserves_last_application_for_closed_tabs() {
         "dev",
         std::slice::from_ref(&pane),
         &BTreeMap::new(),
+        &BTreeMap::new(),
     );
     assert!(history.entries.is_empty());
     history.observe(
@@ -28,12 +29,14 @@ fn excludes_empty_shells_and_preserves_last_application_for_closed_tabs() {
         "dev",
         std::slice::from_ref(&pane),
         &BTreeMap::from([(1, vec!["htop".into()])]),
+        &BTreeMap::new(),
     );
     assert_eq!(history.entries[0].name, "htop");
     history.observe(
         "run-a",
         "dev",
         std::slice::from_ref(&pane),
+        &BTreeMap::new(),
         &BTreeMap::new(),
     );
     assert_eq!(history.entries[0].argv, ["htop"]);
@@ -45,6 +48,7 @@ fn excludes_empty_shells_and_preserves_last_application_for_closed_tabs() {
         "run-a",
         "dev",
         std::slice::from_ref(&pane),
+        &BTreeMap::new(),
         &BTreeMap::new(),
     );
     history.close("run-a", 1, kelpserver::now());
@@ -70,11 +74,17 @@ fn previous_runs_preserve_conversations_and_reused_pane_ids_stay_separate() {
         title: "Review".into(),
         ..Default::default()
     };
-    history.observe("a", "dev", std::slice::from_ref(&pane), &BTreeMap::new());
+    history.observe(
+        "a",
+        "dev",
+        std::slice::from_ref(&pane),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     history.begin_run(kelpserver::now());
     assert_eq!(history.entries[0].reason, "Previous run");
     assert!(history.entries[0].closed_at.is_some());
-    history.observe("b", "dev", &[pane], &BTreeMap::new());
+    history.observe("b", "dev", &[pane], &BTreeMap::new(), &BTreeMap::new());
     assert_eq!(history.entries.len(), 2);
     assert_eq!(
         history.entries[1].command().unwrap(),
@@ -96,6 +106,7 @@ fn unknown_or_invalid_agent_id_uses_picker_and_application_arguments_are_quoted(
         closed_at: Some(kelpserver::now()),
         reason: "Closed".into(),
         sessions: vec![],
+        created_at: None,
     };
     assert_eq!(entry.command().unwrap(), "codex resume");
     entry.kind = Some(Kind::Claude);
@@ -125,8 +136,36 @@ fn observe(history: &mut History, pane: &PaneInfo, at: u64) {
         "dev",
         std::slice::from_ref(pane),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         at,
     );
+}
+
+#[test]
+fn closed_agent_entries_keep_the_pane_creation_time() {
+    let mut history = History::default();
+    let start = kelpserver::now();
+    let pane = agent("one", "/project");
+    let created = BTreeMap::from([(1, start - 30)]);
+    history.observe_at(
+        "run",
+        "dev",
+        std::slice::from_ref(&pane),
+        &BTreeMap::new(),
+        &created,
+        start,
+    );
+    // A later observation without the time (the pane is gone) keeps it.
+    observe(&mut history, &pane, start + 100);
+    history.close("run", 1, start + 200);
+    let entry = &history.entries[0];
+    assert_eq!(entry.created_at, Some(start - 30));
+    assert_eq!(entry.closed_at, Some(start + 200));
+    let json = serde_json::to_value(kelpserver::native::stream::ClosedSession::from(
+        entry.clone(),
+    ))
+    .unwrap();
+    assert_eq!(json["created_at"], start - 30);
 }
 
 #[test]
@@ -224,6 +263,9 @@ fn old_history_files_load_and_sessions_round_trip() {
     let history: History = serde_json::from_value(old).unwrap();
     assert!(history.entries[0].sessions.is_empty());
     assert_eq!(history.entries[0].session_id.as_deref(), Some("s-1"));
+    assert_eq!(history.entries[0].created_at, None);
+    let json = serde_json::to_value(&history).unwrap();
+    assert!(json["entries"][0].get("created_at").is_none());
 
     let mut history = History::default();
     let start = kelpserver::now();
