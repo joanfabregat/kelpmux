@@ -1041,7 +1041,7 @@ fn git_history_reads_a_checkouts_history_and_diffs() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 11);
+    assert_eq!(state["result"]["api_minor"], 12);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -1336,7 +1336,7 @@ fn history_lists_conversations_and_new_resumes_them() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 11);
+    assert_eq!(state["result"]["api_minor"], 12);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -1531,7 +1531,7 @@ fn repos_and_commands_report_read_only_facts_for_the_terminals_table() {
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
     assert_eq!(state["result"]["api_version"], 3);
-    assert_eq!(state["result"]["api_minor"], 11);
+    assert_eq!(state["result"]["api_minor"], 12);
     let operations = state["result"]["operations"].as_array().unwrap();
     assert!(operations.iter().any(|op| op == "repos"));
     assert!(operations.iter().any(|op| op == "commands"));
@@ -1904,7 +1904,7 @@ fn file_requests_and_replies_are_relayed_unchanged() {
     }
     assert_eq!(limits["max_read_bytes"], 8 * 1024 * 1024);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 11);
+    assert_eq!(state["result"]["api_minor"], 12);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -2182,7 +2182,7 @@ fn environments_start_report_and_stop() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 11);
+    assert_eq!(state["result"]["api_minor"], 12);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -2418,7 +2418,7 @@ fn project_status_check_and_delete_run_through_the_bridge() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 11, "{state}");
+    assert_eq!(state["result"]["api_minor"], 12, "{state}");
     assert!(
         state["result"]["operations"]
             .as_array()

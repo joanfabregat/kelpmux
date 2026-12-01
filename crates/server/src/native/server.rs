@@ -2129,6 +2129,7 @@ impl Server {
                             last_seen: e.last_seen,
                         })
                         .collect(),
+                    created_at: None,
                 });
             }
         }
@@ -2730,8 +2731,13 @@ impl Server {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
+        let created = self
+            .panes
+            .iter()
+            .map(|(id, pane)| (*id, pane.created_at))
+            .collect();
         self.history
-            .observe(&self.epoch, &workspace, &self.infos, &commands);
+            .observe(&self.epoch, &workspace, &self.infos, &commands, &created);
         if self.history != old {
             if let Err(error) = self
                 .history

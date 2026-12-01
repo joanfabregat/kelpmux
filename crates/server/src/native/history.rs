@@ -41,6 +41,9 @@ pub struct Entry {
     /// Every conversation the pane hosted, oldest first, at most `SESSION_LIMIT`.
     #[serde(default)]
     pub sessions: Vec<Session>,
+    /// When the pane was created (epoch seconds); absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
 }
 impl Entry {
     /// Record the conversation a pane currently runs, if it has a valid one.
@@ -145,16 +148,19 @@ impl History {
         workspace: &str,
         panes: &[PaneInfo],
         commands: &BTreeMap<u64, Vec<String>>,
+        created: &BTreeMap<u64, u64>,
     ) {
-        self.observe_at(run, workspace, panes, commands, crate::now());
+        self.observe_at(run, workspace, panes, commands, created, crate::now());
     }
-    /// `observe` at an explicit time (epoch seconds).
+    /// `observe` at an explicit time (epoch seconds). `created` maps pane IDs
+    /// to their creation time.
     pub fn observe_at(
         &mut self,
         run: &str,
         workspace: &str,
         panes: &[PaneInfo],
         commands: &BTreeMap<u64, Vec<String>>,
+        created: &BTreeMap<u64, u64>,
         at: u64,
     ) {
         for pane in panes {
@@ -184,11 +190,13 @@ impl History {
                 closed_at: None,
                 reason: String::new(),
                 sessions: Vec::new(),
+                created_at: created.get(&pane.id).copied(),
             };
             // Everything else is replaced on observation; the conversations accumulate.
             let mut old = self.entries.iter_mut().find(|entry| entry.key == key);
             if let Some(old) = &mut old {
                 entry.sessions = std::mem::take(&mut old.sessions);
+                entry.created_at = entry.created_at.or(old.created_at);
             }
             entry.record_session(pane.kind, pane.session_id.as_deref(), &pane.cwd, at);
             if let Some(old) = old {

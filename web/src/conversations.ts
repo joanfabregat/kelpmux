@@ -39,6 +39,9 @@ export type ClosedEntry = {
   session_id?: string | null;
   argv: string[];
   closed_at?: number | null;
+  /** When the terminal opened, in unix seconds (bridge API minor 12);
+   * absent in older records. */
+  created_at?: number;
   reason: string;
   choices: ("resume" | "restart" | "folder")[];
   /** The project the terminal belonged to (bridge API minor 5); none or
