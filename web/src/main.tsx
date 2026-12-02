@@ -344,6 +344,38 @@ function App() {
   /** The bridge reported this workspace's server stopped (its name). */
   const [stopped, setStopped] = useState(""),
     [starting, setStarting] = useState(false);
+  /** The relay now serves another configuration (another build) than the
+   * one this page loaded: the shared worker would refuse to sign in. */
+  const [outdated, setOutdated] = useState(false);
+  /** Whether the relay still serves the configuration this page loaded. */
+  async function relayState(): Promise<"same" | "changed" | "unreachable"> {
+    try {
+      const response = await fetch("/connection.json", { cache: "no-store" });
+      if (!response.ok) return "unreachable";
+      const served = await response.json();
+      return JSON.stringify(served) === JSON.stringify(connection)
+        ? "same"
+        : "changed";
+    } catch {
+      return "unreachable";
+    }
+  }
+  /** The session that already asked the bridge to start its stopped
+   * workspace: a sign-in starts it once, on its own. */
+  const autoStarted = useRef<unknown>(null);
+  async function startWorkspace() {
+    setError("");
+    setStarting(true);
+    // The bridge then connects and sends the usual stream welcome.
+    await rpc("start", { confirmed: true });
+    setStarting(false);
+  }
+  useEffect(() => {
+    if (!stopped || !store.session || autoStarted.current === store.session)
+      return;
+    autoStarted.current = store.session;
+    void startWorkspace();
+  }, [stopped]);
   /** The shared connection's idle warning (IdleWarning.tsx). */
   const [idle, setIdle] = useState<IdleNotice | null>(null);
   const reportActivity = () => {
@@ -2065,6 +2097,20 @@ function App() {
     setError("");
     setConnecting(true);
     setSignedInKey(null);
+    // A page loaded before the relay was redeployed cannot sign in: its
+    // configuration no longer matches the shared worker's.
+    if (!resumeOnly) {
+      const relay = await relayState();
+      if (relay !== "same") {
+        setConnecting(false);
+        if (relay === "changed") setOutdated(true);
+        else
+          setError(
+            "The KelpMux web server is not reachable. Sign in again once it is back.",
+          );
+        return;
+      }
+    }
     setStatus("Starting encrypted SSH connection…");
     store.screens.clear();
     store.leases.clear();
@@ -2115,6 +2161,11 @@ function App() {
       fail(error);
     } finally {
       if (connectionAttempt.current === session) {
+        // A relay restarted with another build ends the connection: say
+        // so now rather than at the next sign-in.
+        void relayState().then((relay) => {
+          if (relay === "changed") setOutdated(true);
+        });
         setOnline(false);
         setConnecting(false);
         setSign(null);
@@ -2619,13 +2670,7 @@ function App() {
           workspace={stopped}
           starting={starting}
           error={error}
-          onStart={async () => {
-            setError("");
-            setStarting(true);
-            // The bridge then connects and sends the usual stream welcome.
-            await rpc("start", { confirmed: true });
-            setStarting(false);
-          }}
+          onStart={() => void startWorkspace()}
           onSignOut={() => {
             setStopped("");
             store.session?.close();
@@ -2670,6 +2715,7 @@ function App() {
             setError("");
             sign?.run();
           }}
+          outdated={outdated}
           onCancelSign={() => {
             sign?.cancel();
             setSign(null);
