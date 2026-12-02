@@ -48,6 +48,10 @@ export type LoginScreenProps = {
   onCancelConnection: () => void;
   onRetrySign: () => void;
   onCancelSign: () => void;
+  /** The relay serves another KelpMux than the one this page was loaded
+   * from (redeployed, or restarted with other settings): signing in needs
+   * a reload first. */
+  outdated?: boolean;
 };
 
 export function LoginScreen({
@@ -67,8 +71,38 @@ export function LoginScreen({
   onCancelConnection,
   onRetrySign,
   onCancelSign,
+  outdated,
 }: LoginScreenProps) {
   const busy = !connection || connecting || keyBusy;
+  if (outdated)
+    return (
+      <main className="login">
+        <div className="login-card">
+          <div className="login-brand">
+            <LoginLogo />
+            {connection?.dev && <span className="env-badge">DEV</span>}
+          </div>
+          <div className="login-head">
+            <h1>KelpMux was updated</h1>
+            <p className="login-target">
+              <Icon name="terminal" size="sm" />
+              <span>
+                The server now runs another version than this page. Your
+                terminals kept running.
+              </span>
+            </p>
+          </div>
+          <button
+            className="connect-primary"
+            onClick={() => location.reload()}
+            autoFocus
+          >
+            <Icon name="refresh-cw" />
+            Reload KelpMux
+          </button>
+        </div>
+      </main>
+    );
   return (
     <main className="login">
       <div className="login-card">
@@ -198,7 +232,7 @@ export function StoppedWorkspace({
           <span className="env-badge">{workspace}</span>
         </div>
         <div className="login-head">
-          <h1>Workspace not running</h1>
+          <h1>{starting ? "Starting workspace…" : "Workspace not running"}</h1>
           <p className="login-target">
             <Icon name="terminal" size="sm" />
             <span>
@@ -217,7 +251,7 @@ export function StoppedWorkspace({
           {starting ? "Starting workspace…" : "Start workspace"}
         </button>
         <p className="login-key-status">
-          Starts this workspace's server with its saved shell and folder, the
+          Signing in starts this workspace's server with its saved shell and folder, the
           same as kelpmux start. It never replaces a running server.
         </p>
         <div className="actions login-secondary">

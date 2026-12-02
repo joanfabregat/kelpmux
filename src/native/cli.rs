@@ -295,13 +295,22 @@ fn web_relay(config: &Path, assets: super::web_relay::Assets) -> Result<()> {
     }
     super::web_relay::run_with_assets(config, assets)
 }
+/// The server a start launches without `--server-binary` or
+/// `KELPSERVER_BINARY`: the `kelpserver` installed beside this executable,
+/// else this executable itself, whose `server` verb runs the same server
+/// (KelpCore merged in, ADR 0004; a build installs `kelpmux` alone).
+fn default_server_binary() -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    let split = current.with_file_name("kelpserver");
+    Ok(if split.is_file() { split } else { current })
+}
 /// Starts the workspace server for `kelpmux start` and `ssh-entry`.
 fn start_server(options: &Options) -> Result<()> {
     let selected_server = options
         .server_binary
         .clone()
         .or_else(|| std::env::var_os("KELPSERVER_BINARY").map(PathBuf::from))
-        .unwrap_or(std::env::current_exe()?.with_file_name("kelpserver"));
+        .map_or_else(default_server_binary, Ok)?;
     // KelpServer records only `shell` and `cwd` in `workspace.json`. The
     // template and UI settings are KelpMux's keys of the same file, saved
     // like before only when this start launches (or replaces) the server; a
