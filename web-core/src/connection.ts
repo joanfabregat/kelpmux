@@ -225,7 +225,10 @@ export class Session {
           "-o",
           "HostKeyAlgorithms=ssh-ed25519",
           "-o",
-          "KexAlgorithms=curve25519-sha256",
+          // Hybrid post-quantum key exchange first (#151): ML-KEM, then
+          // SNTRUP, each combined with X25519. Classical X25519 stays last
+          // only until the SSH servers offer a hybrid method.
+          "KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256",
           "-o",
           "UserKnownHostsFile=/.ssh/known_hosts",
           "-o",
