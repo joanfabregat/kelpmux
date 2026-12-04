@@ -118,7 +118,10 @@ impl HostKeyGate {
                 // KEXINIT, IGNORE and DEBUG do not establish server identity.
                 20 | 2 | 4 => {}
                 // KEX_ECDH_REPLY: the first SSH string is the host public key.
-                // Browser OpenSSH is restricted to curve25519-sha256 below.
+                // OpenSSH (kexgen.c) sends this same message, host key first,
+                // for every method browser OpenSSH offers: mlkem768x25519,
+                // sntrup761x25519 and curve25519. Only the server ephemeral
+                // after the key grows (1120 or 1071 bytes, against 32).
                 31 => {
                     if payload.len() < 5 {
                         return Err("truncated SSH host key".into());
@@ -690,12 +693,32 @@ mod tests {
         bytes.resize(bytes.len() + padding, 0);
         bytes
     }
-    fn exchange(key: &[u8]) -> Vec<u8> {
+    /// Server ephemeral (Q_S) sizes of the methods browser OpenSSH offers:
+    /// mlkem768x25519-sha256 (ML-KEM-768 ciphertext and an X25519 key),
+    /// sntrup761x25519-sha512 (sntrup761 ciphertext and an X25519 key) and
+    /// curve25519-sha256.
+    const EPHEMERALS: [(&str, usize); 3] = [
+        ("mlkem768x25519-sha256", 1088 + 32),
+        ("sntrup761x25519-sha512", 1039 + 32),
+        ("curve25519-sha256", 32),
+    ];
+    /// A server's handshake up to its KEX_ECDH_REPLY (RFC 5656 4 layout,
+    /// shared by OpenSSH's hybrid methods): string K_S, string Q_S, string
+    /// signature; then bytes the relay must forward untouched.
+    fn exchange(key: &[u8], ephemeral: usize) -> Vec<u8> {
+        let ssh_string = |bytes: &[u8]| {
+            let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+            out.extend(bytes);
+            out
+        };
         let mut bytes = b"SSH-2.0-test\r\n".to_vec();
         bytes.extend(packet(&[20, 0]));
         let mut reply = vec![31];
-        reply.extend((key.len() as u32).to_be_bytes());
-        reply.extend(key);
+        reply.extend(ssh_string(key));
+        reply.extend(ssh_string(&vec![0x5a; ephemeral]));
+        let mut signature = ssh_string(b"ssh-ed25519");
+        signature.extend(ssh_string(&[0x77; 64]));
+        reply.extend(ssh_string(&signature));
         bytes.extend(packet(&reply));
         bytes.extend(b"encrypted bytes");
         bytes
@@ -704,26 +727,60 @@ mod tests {
     fn relay_checks_each_actual_handshake_even_when_fragmented() {
         let config = config();
         let key = pinned_key(&config.ssh_host_key).unwrap();
-        let wire = exchange(&key);
-        for size in 1..=wire.len() {
-            let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
-            let mut forwarded = Vec::new();
-            for chunk in wire.chunks(size) {
-                forwarded.extend(gate.receive(chunk).unwrap());
+        for (method, ephemeral) in EPHEMERALS {
+            let wire = exchange(&key, ephemeral);
+            for size in 1..=wire.len() {
+                let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
+                let mut forwarded = Vec::new();
+                for chunk in wire.chunks(size) {
+                    forwarded.extend(gate.receive(chunk).unwrap());
+                }
+                assert!(gate.checked, "{method}, {size}-byte chunks");
+                assert_eq!(forwarded, wire, "{method}, {size}-byte chunks");
             }
-            assert!(gate.checked);
-            assert_eq!(forwarded, wire);
+            let mut wrong = key.clone();
+            wrong[50] ^= 1;
+            let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
+            assert!(
+                gate.receive(&exchange(&wrong, ephemeral)).is_err(),
+                "{method}"
+            );
+            assert!(!gate.checked, "{method}");
         }
-        let mut wrong = key.clone();
-        wrong[50] ^= 1;
-        let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
-        assert!(gate.receive(&exchange(&wrong)).is_err());
-        assert!(!gate.checked);
         // A successful previous connection never authorizes the next one.
         let mut fresh = HostKeyGate::new(&config.ssh_host_key).unwrap();
         let mut premature = b"SSH-2.0-test\r\n".to_vec();
         premature.extend(packet(&[21]));
         assert!(fresh.receive(&premature).is_err());
+    }
+    #[test]
+    fn hybrid_replies_fit_the_handshake_limits() {
+        let config = config();
+        let key = pinned_key(&config.ssh_host_key).unwrap();
+        // The largest reply, ML-KEM's, is far below the packet (65536) and
+        // buffer (131072) limits, even after many KEXINIT-sized packets.
+        let mut wire = b"SSH-2.0-test\r\n".to_vec();
+        for _ in 0..30 {
+            wire.extend(packet(&[20; 1500]));
+        }
+        wire.extend(&exchange(&key, EPHEMERALS[0].1)[b"SSH-2.0-test\r\n".len()..]);
+        let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
+        assert_eq!(gate.receive(&wire).unwrap(), wire);
+        assert!(gate.checked);
+        // The buffer limit still holds while the reply is incomplete.
+        let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
+        let mut flood = b"SSH-2.0-test\r\n".to_vec();
+        flood.extend(packet(&[20; 65000]));
+        flood.extend(packet(&[20; 65000]));
+        flood.extend(packet(&[20; 65000]));
+        assert!(gate.receive(&flood).is_err());
+        // So does the packet count.
+        let mut gate = HostKeyGate::new(&config.ssh_host_key).unwrap();
+        let mut many = b"SSH-2.0-test\r\n".to_vec();
+        for _ in 0..33 {
+            many.extend(packet(&[2]));
+        }
+        assert!(gate.receive(&many).is_err());
     }
     #[test]
     fn host_key_gate_rejects_malformed_and_unbounded_handshakes() {
@@ -769,7 +826,10 @@ mod tests {
     #[test]
     fn interactive_relay_round_trip_probe() {
         use tungstenite::client::IntoClientRequest;
-        let wire = exchange(&pinned_key(&config().ssh_host_key).unwrap());
+        let wire = exchange(
+            &pinned_key(&config().ssh_host_key).unwrap(),
+            EPHEMERALS[0].1,
+        );
         let target = TcpListener::bind("127.0.0.1:0").unwrap();
         let target_address = target.local_addr().unwrap();
         let expected = wire.len();
