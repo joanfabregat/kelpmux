@@ -1919,6 +1919,8 @@ fn dictation_is_off_until_configured_and_takes_only_uploaded_clips() {
     assert_eq!(status["result"]["available"], true, "{status}");
     assert!(status["result"]["reason"].is_null());
     assert!(!status.to_string().contains(secret));
+    assert_eq!(status["result"]["key_source"], "file");
+    assert_eq!(status["result"]["key_file"], json!(key));
     fs::remove_file(&key).unwrap();
     let status = poll(&mut bridge, &|s| s["available"] == false);
     assert!(
@@ -1927,6 +1929,47 @@ fn dictation_is_off_until_configured_and_takes_only_uploaded_clips() {
             .unwrap()
             .contains("does not exist"),
         "{status}"
+    );
+
+    // A key command: the status only checks that its program exists and
+    // never runs it (it may reach a KMS on every status request).
+    let ran = server.root.join("key-command-ran");
+    let command = json!([
+        "/bin/sh",
+        "-c",
+        format!("touch '{}'; echo {secret}", ran.display())
+    ]);
+    fs::write(
+        &config,
+        format!("[dictation]\nopenai_key_command = {command}\nlanguage = \"fr\"\n"),
+    )
+    .unwrap();
+    let status = poll(&mut bridge, &|s| s["language"] == "fr");
+    assert_eq!(status["result"]["available"], true, "{status}");
+    assert_eq!(status["result"]["key_source"], "command");
+    assert_eq!(status["result"]["key_command"], command);
+    assert!(status["result"]["key_file"].is_null());
+    assert!(!ran.exists(), "the status ran the key command");
+    // The web client can set neither the key file nor the command.
+    for (n, change) in [
+        json!({"dictation.openai_key_command": ["/bin/sh", "-c", "id"]}),
+        json!({"dictation.openai_key_file": "/tmp/key"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = bridge.web(250 + n as u64, "config_set", json!({"changes": change}));
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("cannot be changed here")),
+            "{change}: {reply}"
+        );
+    }
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("openai_key_command = [\"/bin/sh\"")
     );
 
     // Only dictation uploads are taken: another file is refused and kept.

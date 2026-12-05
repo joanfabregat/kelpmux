@@ -18,14 +18,19 @@
 //!
 //! # The key
 //!
-//! `[dictation]` in `config.toml` names the key file
-//! (`user_config::DictationSettings`). [`read_key`] reads it for each
-//! transcription, and only when it is a regular file (not a symbolic link)
-//! owned by this user with no permissions for group or others. The key is
-//! sent to OpenAI's API only, over HTTPS with certificate verification and
-//! never through a proxy; it is never returned, logged or written, and
-//! errors never quote it (OpenAI's own messages are filtered, see
-//! [`answer`]).
+//! `[dictation]` in `config.toml` names a key file or a key command
+//! (`user_config::DictationKey`), and the key is read again for each
+//! transcription. [`read_key`] reads a file only when it is a regular file
+//! (not a symbolic link) owned by this user with no permissions for group
+//! or others. [`run_key_command`] runs a command (argv, no shell, no
+//! input, [`KEY_COMMAND_TIMEOUT`]), so the key can stay encrypted at rest
+//! (`sops --decrypt`); its output is never logged or returned, and its
+//! errors carry at most a filtered line of its error output.
+//! `dictation_status` never runs the command (it may reach a KMS): it only
+//! checks that the program exists ([`resolve_program`]). The key is sent to
+//! OpenAI's API only, over HTTPS with certificate verification and never
+//! through a proxy; it is never returned, logged or written, and errors
+//! never quote it (OpenAI's own messages are filtered, see [`answer`]).
 //!
 //! # Transcribing
 //!
@@ -34,26 +39,28 @@
 //! `dictation_transcribe` answers at once with a job number;
 //! `dictation_result` answers when the job is done, or after [`WAIT`] with
 //! `{"done": false}`, so the browser's request timeout never cuts a long
-//! transcription short.
-use super::user_config::DictationSettings;
+//! transcription short. A key command runs on that thread too.
+use super::user_config::{DictationKey, DictationSettings};
 use crate::Result;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     ffi::CString,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Read,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
+            process::{CommandExt, ExitStatusExt},
         },
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// OpenAI's transcription endpoint.
@@ -78,6 +85,12 @@ const CLIP_TYPES: &[(&str, &str)] = &[
 ];
 /// Largest key file read.
 const MAX_KEY_FILE: u64 = 4096;
+/// How long the key command may run before it is killed.
+pub const KEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bytes of the key command's output, and of its error output, kept.
+const KEY_COMMAND_OUTPUT: usize = 4096;
+/// Longest line of the key command's error output shown, in characters.
+const KEY_COMMAND_HINT: usize = 200;
 /// Longest accepted key.
 const MAX_KEY: usize = 1024;
 /// Largest OpenAI answer read.
@@ -104,9 +117,9 @@ pub struct Clip {
     pub bytes: Vec<u8>,
 }
 
-/// Why dictation is off when no key file is configured.
+/// Why dictation is off when no key file or command is configured.
 fn off() -> String {
-    "dictation is off: set dictation.openai_key_file in the KelpMux configuration (kelpmux config path)".into()
+    "dictation is off: set dictation.openai_key_file or dictation.openai_key_command in the KelpMux configuration (kelpmux config path)".into()
 }
 
 /// A key as OpenAI issues them: printable ASCII without spaces.
@@ -176,11 +189,250 @@ pub fn read_key(path: &Path) -> std::result::Result<String, String> {
     Ok(key.to_owned())
 }
 
-/// Whether dictation can be used with these settings: `Ok` when a key file
-/// is configured and holds a usable key, else why not.
+/// The key command's program: a path, which must be an executable regular
+/// file, or a name, looked up in the bridge's `PATH` (absolute entries
+/// only). Nothing is run.
+pub fn resolve_program(program: &str) -> std::result::Result<PathBuf, String> {
+    let runnable = |meta: &fs::Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        if !path.is_absolute() {
+            return Err(format!(
+                "the OpenAI key command's program {program} is not an absolute path"
+            ));
+        }
+        return match fs::metadata(&path) {
+            Err(_) => Err(format!(
+                "the OpenAI key command's program {program} does not exist"
+            )),
+            Ok(meta) if !runnable(&meta) => Err(format!(
+                "the OpenAI key command's program {program} is not an executable file"
+            )),
+            Ok(_) => Ok(path),
+        };
+    }
+    std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(program))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|path| fs::metadata(path).is_ok_and(|meta| runnable(&meta)))
+        .ok_or_else(|| {
+            format!(
+                "the OpenAI key command's program `{program}` is not in the web bridge's PATH; name it by its absolute path"
+            )
+        })
+}
+
+/// Reads at most `limit` bytes from `pipe` on a thread of its own, and the
+/// rest without keeping it, so the program never blocks on a full pipe.
+fn capture(mut pipe: impl Read + Send + 'static, limit: usize) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(limit.saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        chunk.fill(0);
+        bytes
+    })
+}
+
+/// The first non-empty line of the key command's error output, for an
+/// error message: control characters become spaces, words with `sk-` or
+/// `*` (what a key, or a masked one, looks like) are dropped, and at most
+/// [`KEY_COMMAND_HINT`] characters are kept.
+fn command_hint(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line: String = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.split_whitespace()
+        .filter(|word| !word.contains("sk-") && !word.contains('*'))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(KEY_COMMAND_HINT)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+/// `20 seconds`, or `300 ms` below a second.
+fn duration_text(duration: Duration) -> String {
+    if duration.as_millis().is_multiple_of(1000) {
+        format!("{} seconds", duration.as_secs())
+    } else {
+        format!("{} ms", duration.as_millis())
+    }
+}
+
+/// Runs the key command (`argv`: the program, then its arguments) without
+/// a shell: no input, the bridge's environment as it is, in a session of
+/// its own (killed with the bridge), killed with everything it started
+/// after `timeout`, and always waited for. The key is the first non-empty
+/// line of its output, which must pass [`valid_key`]. Its output is never
+/// returned or logged; errors say how it ended, with at most a filtered
+/// line of its error output ([`command_hint`]).
+pub fn run_key_command(argv: &[String], timeout: Duration) -> std::result::Result<String, String> {
+    let (program, args) = argv.split_first().ok_or_else(off)?;
+    let path = resolve_program(program)?;
+    let mut command = Command::new(&path);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // A program just written can be briefly busy (`ETXTBSY`) while another
+    // thread's child still holds it open.
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(match error.raw_os_error() {
+                    Some(libc::ENOENT) => format!(
+                        "the OpenAI key command's program {} does not exist",
+                        path.display()
+                    ),
+                    Some(libc::EACCES) => format!(
+                        "the OpenAI key command's program {} cannot be run",
+                        path.display()
+                    ),
+                    _ => format!("the OpenAI key command could not be started: {error}"),
+                });
+            }
+        }
+    };
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        // SAFETY: the child leads its own process group.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        return Err("the OpenAI key command's output is unavailable".into());
+    };
+    let (out, err) = (
+        capture(stdout, KEY_COMMAND_OUTPUT),
+        capture(stderr, KEY_COMMAND_OUTPUT),
+    );
+    let until = Instant::now() + timeout;
+    let mut status = None;
+    let timed_out = loop {
+        if status.is_none() {
+            status = child.try_wait().ok().flatten();
+        }
+        // Done once it has ended and its output is closed (something it
+        // started may still hold the output open).
+        if status.is_some() && out.is_finished() && err.is_finished() {
+            break false;
+        }
+        if Instant::now() >= until {
+            // SAFETY: the child leads its own process group, which outlives
+            // it while anything it started is left: kill them all.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            if status.is_none() {
+                let _ = child.wait();
+            }
+            break true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // Something that escaped the kill (a daemon in a session of its own)
+    // may still hold the output open: wait a moment, then leave it.
+    let grace = Instant::now() + Duration::from_secs(1);
+    while !(out.is_finished() && err.is_finished()) && Instant::now() < grace {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut output = if out.is_finished() {
+        out.join().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let hint = if err.is_finished() {
+        let mut errors = err.join().unwrap_or_default();
+        let hint = command_hint(&errors);
+        errors.fill(0);
+        hint
+    } else {
+        String::new()
+    };
+    let failed = |what: String| {
+        if hint.is_empty() {
+            format!("the OpenAI key command {what}")
+        } else {
+            format!("the OpenAI key command {what}: {hint}")
+        }
+    };
+    let outcome = match status {
+        _ if timed_out => Err(failed(format!(
+            "timed out after {}",
+            duration_text(timeout)
+        ))),
+        Some(status) if status.success() => output
+            .split(|byte| *byte == b'\n')
+            .map(<[u8]>::trim_ascii)
+            .find(|line| !line.is_empty())
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .filter(|key| valid_key(key))
+            .map(str::to_owned)
+            .ok_or_else(|| failed("printed no key".into())),
+        Some(status) => Err(failed(match status.code() {
+            Some(code) => format!("failed (exit {code})"),
+            None => format!(
+                "failed (killed by signal {})",
+                status.signal().unwrap_or_default()
+            ),
+        })),
+        None => Err(failed("ended without a status".into())),
+    };
+    output.fill(0);
+    outcome
+}
+
+/// The API key from wherever the settings say: the file or the command.
+fn read_key_from(key: &DictationKey, timeout: Duration) -> std::result::Result<String, String> {
+    match key {
+        DictationKey::File(path) => read_key(path),
+        DictationKey::Command(argv) => run_key_command(argv, timeout),
+    }
+}
+
+/// Whether dictation can be used with these settings, else why not: a key
+/// file must hold a usable key; a key command's program must exist (the
+/// command itself runs only for a transcription).
 pub fn availability(settings: &DictationSettings) -> std::result::Result<(), String> {
-    let path = settings.key_file.as_deref().ok_or_else(off)?;
-    read_key(path).map(|_| ())
+    match settings.key.as_ref().ok_or_else(off)? {
+        DictationKey::File(path) => read_key(path).map(|_| ()),
+        DictationKey::Command(argv) => resolve_program(argv.first().ok_or_else(off)?).map(|_| ()),
+    }
 }
 
 /// The content type of a clip extension, when it is one the web client
@@ -444,8 +696,7 @@ pub fn answer(code: u16, body: &[u8], key: &str) -> std::result::Result<String, 
         format!(": {message}")
     };
     Err(match code {
-        401 => "OpenAI refused the API key (HTTP 401); check the key in dictation.openai_key_file"
-            .into(),
+        401 => "OpenAI refused the API key (HTTP 401); check the key that dictation.openai_key_file or dictation.openai_key_command gives".into(),
         403 => format!("OpenAI refused the request (HTTP 403){detail}"),
         404 => format!(
             "OpenAI does not know the model or endpoint (HTTP 404){detail}; check dictation.model"
@@ -494,6 +745,8 @@ pub struct Dictation {
     endpoint: String,
     agent: ureq::Agent,
     jobs: Arc<Jobs>,
+    /// How long a key command may run ([`KEY_COMMAND_TIMEOUT`]).
+    key_command_timeout: Duration,
 }
 impl Dictation {
     /// Dictation with OpenAI's API: HTTPS only, certificates verified with
@@ -522,21 +775,31 @@ impl Dictation {
                 .build()
                 .into(),
             jobs: Arc::default(),
+            key_command_timeout: KEY_COMMAND_TIMEOUT,
         }
     }
     fn settings(&self) -> DictationSettings {
         (self.settings)().unwrap_or_default()
     }
     /// `dictation_status`: whether dictation can be used, and if not why;
-    /// the model, the language and the clip limits. Never the key.
+    /// how the key is read (`key_source`: the file's path, or the command,
+    /// whose arguments name files, never secrets), the model, the language
+    /// and the clip limits. Never the key, and the key command is not run.
     pub fn status(&self) -> Value {
         let settings = self.settings();
         let reason = availability(&settings).err();
+        let (source, file, command) = match &settings.key {
+            Some(DictationKey::File(path)) => (Some("file"), Some(path), None),
+            Some(DictationKey::Command(argv)) => (Some("command"), None, Some(argv)),
+            None => (None, None, None),
+        };
         json!({
             "available": reason.is_none(),
             "reason": reason,
             "provider": "openai",
-            "key_file": settings.key_file,
+            "key_source": source,
+            "key_file": file,
+            "key_command": command,
             "model": settings.model,
             "language": settings.language,
             "max_bytes": MAX_CLIP_BYTES,
@@ -554,14 +817,21 @@ impl Dictation {
         send(&self.agent, &self.endpoint, settings, key, clip)
     }
     /// `dictation_transcribe {"path": …}`: takes the uploaded clip (see
-    /// [`take_clip`]; it is removed whatever happens next), reads the key
-    /// and starts the transcription on its own thread. Answers
-    /// `{"job": n}` at once; one transcription runs at a time.
+    /// [`take_clip`]; it is removed whatever happens next) and starts the
+    /// transcription on its own thread. A key file is read here, so its
+    /// problems answer this request; a key command runs on the
+    /// transcription's thread, since it may take seconds (a KMS
+    /// decryption). Answers `{"job": n}` at once; one transcription runs at
+    /// a time.
     pub fn transcribe(&self, p: &Value) -> Result<Value> {
         let path = p["path"].as_str().ok_or("path required")?;
         let clip = take_clip(path)?;
         let settings = self.settings();
-        let key = read_key(settings.key_file.as_deref().ok_or_else(off)?)?;
+        let source = settings.key.clone().ok_or_else(off)?;
+        let key = match &source {
+            DictationKey::File(path) => Some(read_key(path)?),
+            DictationKey::Command(_) => None,
+        };
         let id = {
             let mut state = self.jobs.lock();
             if state.running.is_some() {
@@ -574,9 +844,11 @@ impl Dictation {
         let jobs = self.jobs.clone();
         let agent = self.agent.clone();
         let endpoint = self.endpoint.clone();
+        let timeout = self.key_command_timeout;
         thread::spawn(move || {
-            let outcome = send(&agent, &endpoint, &settings, &key, &clip);
-            drop(key);
+            let outcome = key
+                .map_or_else(|| read_key_from(&source, timeout), Ok)
+                .and_then(|key| send(&agent, &endpoint, &settings, &key, &clip));
             let mut state = jobs.lock();
             state.running = None;
             state.finished.push_back((id, outcome));
@@ -736,7 +1008,7 @@ mod tests {
         private(&key, 0o400);
         assert_eq!(read_key(&key).unwrap(), KEY);
         let settings = DictationSettings {
-            key_file: Some(key.clone()),
+            key: Some(DictationKey::File(key.clone())),
             ..DictationSettings::default()
         };
         assert_eq!(availability(&settings), Ok(()));
@@ -910,7 +1182,7 @@ mod tests {
             bytes: b"\x00\x01audio\r\n--".to_vec(),
         };
         let settings = DictationSettings {
-            key_file: Some("/k".into()),
+            key: Some(DictationKey::File("/k".into())),
             model: "gpt-4o-transcribe".into(),
             language: Some("fr".into()),
         };
@@ -1046,7 +1318,7 @@ mod tests {
         fs::write(&key, format!("{KEY}\n")).unwrap();
         private(&key, 0o600);
         let settings = DictationSettings {
-            key_file: Some(key.clone()),
+            key: Some(DictationKey::File(key.clone())),
             model: "gpt-4o-mini-transcribe".into(),
             language: Some("en".into()),
         };
@@ -1113,7 +1385,7 @@ mod tests {
         let temp = Temp::new();
         let key = temp.0.join("key");
         let settings = DictationSettings {
-            key_file: Some(key.clone()),
+            key: Some(DictationKey::File(key.clone())),
             ..DictationSettings::default()
         };
         let (endpoint, _requests) = fake(
@@ -1175,6 +1447,240 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// `/bin/sh -c SCRIPT` as a key command.
+    fn shell(script: &str) -> Vec<String> {
+        vec!["/bin/sh".into(), "-c".into(), script.into()]
+    }
+
+    #[test]
+    fn key_commands_print_the_key_on_their_first_line() {
+        let run = |script: &str| run_key_command(&shell(script), KEY_COMMAND_TIMEOUT);
+        assert_eq!(run("printf 'sk-test\\n'"), Ok("sk-test".into()));
+        // The first non-empty line, trimmed; the rest is ignored.
+        assert_eq!(
+            run(&format!("printf '\\n  {KEY}  \\nsecond line\\n'")),
+            Ok(KEY.into())
+        );
+        // No input: a program reading it sees its end at once.
+        let error = run_key_command(&["/bin/cat".into()], KEY_COMMAND_TIMEOUT).unwrap_err();
+        assert_eq!(error, "the OpenAI key command printed no key");
+        // Output past 4 KiB is read and dropped, so the program never
+        // blocks on it.
+        assert_eq!(
+            run("printf 'sk-big\\n'; head -c 200000 /dev/zero"),
+            Ok("sk-big".into())
+        );
+        // The arguments are passed as they are: no shell expands them.
+        assert_eq!(
+            run_key_command(
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s\\n' \"$1\"".into(),
+                    "sh".into(),
+                    "sk-$HOME~*".into()
+                ],
+                KEY_COMMAND_TIMEOUT
+            ),
+            Ok("sk-$HOME~*".into())
+        );
+    }
+
+    #[test]
+    fn failed_key_commands_say_how_without_their_output() {
+        let run = |script: &str| run_key_command(&shell(script), KEY_COMMAND_TIMEOUT).unwrap_err();
+        // A non-zero exit, with the first line of the error output minus
+        // anything that looks like a key, and never the output.
+        let error = run(
+            "echo sk-printed; printf '\\n  Failed to decrypt: sk-leaked ***masked key\\033[31m denied\\nsecond line\\n' >&2; exit 3",
+        );
+        assert_eq!(
+            error,
+            "the OpenAI key command failed (exit 3): Failed to decrypt: key [31m denied"
+        );
+        let long = run("printf '%0300d\\n' 0 >&2; exit 1");
+        assert!(
+            long.starts_with("the OpenAI key command failed (exit 1): 000"),
+            "{long}"
+        );
+        assert_eq!(
+            long.len(),
+            "the OpenAI key command failed (exit 1): ".len() + 200
+        );
+        assert_eq!(run("exit 4"), "the OpenAI key command failed (exit 4)");
+        assert_eq!(
+            run("kill -9 $$"),
+            "the OpenAI key command failed (killed by signal 9)"
+        );
+        // Output without a key: never quoted.
+        for script in [
+            "true",
+            "printf '\\n \\n'",
+            "printf 'sk-two words\\n'",
+            "printf 'sk-\\001\\n'",
+        ] {
+            let error = run(script);
+            assert_eq!(error, "the OpenAI key command printed no key", "{script}");
+        }
+        assert_eq!(
+            run("echo 'not a key'; echo 'expected a key file' >&2"),
+            "the OpenAI key command printed no key: expected a key file"
+        );
+        // Killed after the timeout, with what it started, and waited for.
+        let started = Instant::now();
+        let error = run_key_command(
+            &shell("echo waiting >&2; sleep 30; echo sk-late"),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "the OpenAI key command timed out after 300 ms: waiting"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A program that does not exist, or cannot run.
+        let temp = Temp::new();
+        let missing = temp.0.join("openai-key");
+        let error =
+            run_key_command(&[missing.display().to_string()], KEY_COMMAND_TIMEOUT).unwrap_err();
+        assert!(error.ends_with("openai-key does not exist"), "{error}");
+        fs::write(&missing, "#!/bin/sh\necho sk-x\n").unwrap();
+        private(&missing, 0o600);
+        let error =
+            run_key_command(&[missing.display().to_string()], KEY_COMMAND_TIMEOUT).unwrap_err();
+        assert!(error.ends_with("is not an executable file"), "{error}");
+        let error = run_key_command(&["kelpmux-no-such-key-program".into()], KEY_COMMAND_TIMEOUT)
+            .unwrap_err();
+        assert!(error.contains("is not in the web bridge's PATH"), "{error}");
+        assert!(command_hint(b"").is_empty());
+    }
+
+    #[test]
+    fn the_status_never_runs_the_key_command() {
+        let temp = Temp::new();
+        let marker = temp.0.join("ran");
+        let argv = shell(&format!(
+            "touch '{}'; printf '%s\\n' {KEY}",
+            marker.display()
+        ));
+        let settings = DictationSettings {
+            key: Some(DictationKey::Command(argv.clone())),
+            ..DictationSettings::default()
+        };
+        let shared = settings.clone();
+        let dictation = Dictation::local(
+            "http://127.0.0.1:9/",
+            Arc::new(move || Some(shared.clone())),
+        );
+        let status = dictation.status();
+        assert_eq!(status["available"], true, "{status}");
+        assert_eq!(status["key_source"], "command");
+        assert_eq!(status["key_command"], json!(argv));
+        assert!(status["key_file"].is_null());
+        assert!(!marker.exists(), "the status only checks the program");
+        assert_eq!(availability(&settings), Ok(()));
+        assert!(!marker.exists());
+        // A key file is reported as such.
+        let file = DictationSettings {
+            key: Some(DictationKey::File(temp.0.join("key"))),
+            ..DictationSettings::default()
+        };
+        let dictation =
+            Dictation::local("http://127.0.0.1:9/", Arc::new(move || Some(file.clone())));
+        let status = dictation.status();
+        assert_eq!(status["key_source"], "file");
+        assert!(status["key_command"].is_null());
+        // A program that is not there: unavailable, with the reason.
+        let gone = DictationSettings {
+            key: Some(DictationKey::Command(vec![
+                "/nonexistent/sops".into(),
+                "-d".into(),
+            ])),
+            ..DictationSettings::default()
+        };
+        let reason = availability(&gone).unwrap_err();
+        assert!(
+            reason.contains("/nonexistent/sops does not exist"),
+            "{reason}"
+        );
+        let off = Dictation::local("http://127.0.0.1:9/", Arc::new(|| None)).status();
+        assert!(off["key_source"].is_null());
+    }
+
+    #[test]
+    fn transcriptions_run_the_key_command_on_their_own_thread() {
+        let temp = Temp::new();
+        let (endpoint, requests) = fake(200, r#"{"text":"git status"}"#);
+        let settings = DictationSettings {
+            key: Some(DictationKey::Command(shell(&format!(
+                "printf '%s\\n' {KEY}"
+            )))),
+            ..DictationSettings::default()
+        };
+        let shared = settings.clone();
+        let dictation = Dictation::local(&endpoint, Arc::new(move || Some(shared.clone())));
+        let wait = |dictation: &Dictation, job: u64| {
+            let (sender, replies) = std::sync::mpsc::channel();
+            dictation
+                .result(
+                    &json!({"job": job}),
+                    Box::new(move |reply| sender.send(reply).unwrap()),
+                )
+                .unwrap();
+            replies.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        let path = upload(&temp.0, "kelpmux-dictation.webm", b"x");
+        let job = dictation
+            .transcribe(&json!({"path": path.to_str().unwrap()}))
+            .unwrap()["job"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            wait(&dictation, job),
+            Ok(json!({"done": true, "text": "git status"}))
+        );
+        let (_, headers, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(headers.contains(&("authorization".into(), format!("Bearer {KEY}"))));
+
+        // A failing command fails the transcription; nothing is sent.
+        let failing = DictationSettings {
+            key: Some(DictationKey::Command(shell(
+                "echo 'no KMS access' >&2; exit 2",
+            ))),
+            ..DictationSettings::default()
+        };
+        let dictation = Dictation::local(&endpoint, Arc::new(move || Some(failing.clone())));
+        let path = upload(&temp.0, "kelpmux-dictation.webm", b"x");
+        let job = dictation
+            .transcribe(&json!({"path": path.to_str().unwrap()}))
+            .unwrap()["job"]
+            .as_u64()
+            .unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            wait(&dictation, job),
+            Err("the OpenAI key command failed (exit 2): no KMS access".into())
+        );
+        // A slow one times out.
+        let slow = DictationSettings {
+            key: Some(DictationKey::Command(shell("sleep 30"))),
+            ..DictationSettings::default()
+        };
+        let mut dictation = Dictation::local(&endpoint, Arc::new(move || Some(slow.clone())));
+        dictation.key_command_timeout = Duration::from_millis(200);
+        let path = upload(&temp.0, "kelpmux-dictation.webm", b"x");
+        let job = dictation
+            .transcribe(&json!({"path": path.to_str().unwrap()}))
+            .unwrap()["job"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            wait(&dictation, job),
+            Err("the OpenAI key command timed out after 200 ms".into())
+        );
+        assert!(requests.try_recv().is_err(), "nothing reached the stand-in");
+    }
+
     #[test]
     fn the_real_client_only_speaks_https() {
         let temp = Temp::new();
@@ -1182,7 +1688,7 @@ mod tests {
         fs::write(&key, KEY).unwrap();
         private(&key, 0o600);
         let settings = DictationSettings {
-            key_file: Some(key),
+            key: Some(DictationKey::File(key)),
             ..DictationSettings::default()
         };
         // An `http://` endpoint is refused before anything is sent; the

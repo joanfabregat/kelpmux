@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./status";
 import {
   Dictation,
+  commandLine,
   formatElapsed,
   readDictationStatus,
   transcribe,
@@ -258,7 +259,7 @@ export function DictationButton({
  * the key and the model are configured on the server only. */
 export function DictationSettings({ control }: { control: DictationControl }) {
   const { status, refresh } = control;
-  // Opening this section asks again: the key file may have just changed.
+  // Opening this section asks again: the key settings may have just changed.
   useEffect(() => refresh(), [refresh]);
   return (
     <>
@@ -275,12 +276,15 @@ export function DictationSettings({ control }: { control: DictationControl }) {
           terminal (Escape cancels). The transcript is pasted into the
           terminal without Enter, so you can check it first.
         </p>
-      ) : !status.keyFile ? (
+      ) : !status.keySource ? (
         // Not set up: no error, only how to turn it on.
         <p className="setting-hint" data-dictation-reason>
-          Off. To turn it on, put an OpenAI API key in a file only you can
-          read (<span className="mono">chmod 600</span>) and name that file
-          as <span className="mono">openai_key_file</span> under{" "}
+          Off. To turn it on, keep an OpenAI API key encrypted (with SOPS,
+          for instance) and name the command that prints it as{" "}
+          <span className="mono">openai_key_command</span>, or put the key
+          in a file only you can read (
+          <span className="mono">chmod 600</span>) and name that file as{" "}
+          <span className="mono">openai_key_file</span>, under{" "}
           <span className="mono">[dictation]</span> in the KelpMux
           configuration file.
         </p>
@@ -297,8 +301,21 @@ export function DictationSettings({ control }: { control: DictationControl }) {
           <dd className="mono">{status.model || "—"}</dd>
           <dt>Language</dt>
           <dd>{status.language || "Detected"}</dd>
-          <dt>Key file</dt>
-          <dd className="mono">{status.keyFile || "Not set"}</dd>
+          {status.keySource === "command" && status.keyCommand ? (
+            <>
+              <dt>Key command</dt>
+              <dd className="mono" data-dictation-key>
+                {commandLine(status.keyCommand)}
+              </dd>
+            </>
+          ) : (
+            <>
+              <dt>Key file</dt>
+              <dd className="mono" data-dictation-key>
+                {status.keyFile || "Not set"}
+              </dd>
+            </>
+          )}
           <dt>Longest recording</dt>
           <dd>{Math.round(status.maxSeconds / 60)} minutes, 25 MB</dd>
         </dl>

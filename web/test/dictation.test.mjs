@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   Dictation,
+  commandLine,
   clipName,
   dictationText,
   formatElapsed,
@@ -43,6 +44,60 @@ test("the bridge's status is read with its limits bounded", () => {
   assert.equal(
     readDictationStatus({ available: false }).reason,
     "Dictation is unavailable.",
+  );
+});
+
+test("the status says how the key is read, never more", () => {
+  const off = readDictationStatus({
+    available: false,
+    reason: "dictation is off",
+    key_source: null,
+    key_file: null,
+    key_command: null,
+  });
+  assert.equal(off.keySource, null);
+  assert.equal(off.keyCommand, null);
+  const file = readDictationStatus({
+    available: true,
+    key_source: "file",
+    key_file: "/home/u/.config/kelpmux/openai-key",
+    key_command: null,
+  });
+  assert.equal(file.keySource, "file");
+  assert.equal(file.keyFile, "/home/u/.config/kelpmux/openai-key");
+  const argv = ["/usr/local/bin/sops", "-d", "--extract", '["api_key"]', "/k.enc.yaml"];
+  const command = readDictationStatus({
+    available: true,
+    key_source: "command",
+    key_file: null,
+    key_command: argv,
+  });
+  assert.equal(command.keySource, "command");
+  assert.deepEqual(command.keyCommand, argv);
+  // A malformed or oversized command is not shown.
+  for (const key_command of [[], ["/bin/sh", 3], "sops -d", Array(33).fill("a")]) {
+    const status = readDictationStatus({
+      available: false,
+      key_source: "command",
+      key_command,
+    });
+    assert.equal(status.keySource, null, JSON.stringify(key_command));
+    assert.equal(status.keyCommand, null);
+  }
+  assert.equal(
+    readDictationStatus({ available: false, key_source: "other" }).keySource,
+    null,
+  );
+});
+
+test("key commands read as one line, quoted where a shell would", () => {
+  assert.equal(
+    commandLine(["/usr/local/bin/sops", "-d", "--extract", '["api_key"]', "/k.enc.yaml"]),
+    `/usr/local/bin/sops -d --extract '["api_key"]' /k.enc.yaml`,
+  );
+  assert.equal(
+    commandLine(["pass", "show", "open ai", "it's", "", "~/x", "$HOME"]),
+    `pass show 'open ai' 'it'\\''s' '' '~/x' '$HOME'`,
   );
 });
 

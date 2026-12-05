@@ -27,10 +27,17 @@ export type DictationStatus = {
   reason: string;
   model: string;
   language: string | null;
+  /** How the server reads the API key; null when it is not configured. */
+  keySource: "file" | "command" | null;
   keyFile: string | null;
+  /** The key command: the program, then its arguments (never the key). */
+  keyCommand: string[] | null;
   maxBytes: number;
   maxSeconds: number;
 };
+
+/** Most elements of a key command shown (the server accepts 32). */
+const MAX_COMMAND = 32;
 
 /** `dictation_status`'s answer, or null when it is malformed. */
 export function readDictationStatus(value: any): DictationStatus | null {
@@ -40,6 +47,20 @@ export function readDictationStatus(value: any): DictationStatus | null {
     Number.isSafeInteger(n) && (n as number) > 0
       ? Math.min(n as number, limit)
       : limit;
+  const keyFile = typeof value.key_file === "string" ? value.key_file : null;
+  const keyCommand =
+    Array.isArray(value.key_command) &&
+    value.key_command.length > 0 &&
+    value.key_command.length <= MAX_COMMAND &&
+    value.key_command.every((arg: unknown) => typeof arg === "string")
+      ? (value.key_command as string[])
+      : null;
+  const keySource =
+    value.key_source === "command" && keyCommand
+      ? "command"
+      : value.key_source === "file" || (value.key_source === undefined && keyFile)
+        ? "file"
+        : null;
   return {
     available: value.available,
     reason: value.available
@@ -49,10 +70,24 @@ export function readDictationStatus(value: any): DictationStatus | null {
         : "Dictation is unavailable.",
     model: typeof value.model === "string" ? value.model : "",
     language: typeof value.language === "string" ? value.language : null,
-    keyFile: typeof value.key_file === "string" ? value.key_file : null,
+    keySource,
+    keyFile,
+    keyCommand: keySource === "command" ? keyCommand : null,
     maxBytes: bound(value.max_bytes, MAX_BYTES),
     maxSeconds: bound(value.max_seconds, MAX_SECONDS),
   };
+}
+
+/** A key command as one line to read, each element quoted when a shell
+ * would split or expand it (the server runs it without a shell). */
+export function commandLine(argv: string[]): string {
+  return argv
+    .map((arg) =>
+      arg && /^[\w@%+=:,./~-]+$/.test(arg) && !arg.startsWith("~")
+        ? arg
+        : `'${arg.replaceAll("'", `'\\''`)}'`,
+    )
+    .join(" ");
 }
 
 /** One recording at a time, for the terminal it started in. */

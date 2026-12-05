@@ -133,6 +133,29 @@ for (const [engine, launcher, options] of [
       await context.close();
       assert.deepEqual(errors, []);
     }
+    {
+      // A key command: available, and Settings shows the command.
+      const { context, page, errors } = await open(browser, "?status=command");
+      const key = page.locator("[data-dictation-key]");
+      await key.waitFor();
+      assert.equal(
+        await key.innerText(),
+        `/usr/local/bin/sops --decrypt --extract '["api_key"]' /home/you/.config/kelpmux/openai-key.enc.yaml`,
+      );
+      assert.match(
+        await page.locator("[data-settings]").innerText(),
+        /Key command/,
+      );
+      if (engine === "chromium") {
+        // WebKit's build may not record, which hides the microphone.
+        await mic(page, 1).waitFor();
+        assert.equal(await page.locator("[data-dictation-reason]").count(), 0);
+      }
+      assert.equal(await page.evaluate(() => window.micRequests), 0);
+      await shot(page, "2-key-command", engine);
+      await context.close();
+      assert.deepEqual(errors, []);
+    }
     if (engine !== "chromium") {
       // WebKit: the microphone shows when available; recording itself
       // needs Chromium's fake microphone.

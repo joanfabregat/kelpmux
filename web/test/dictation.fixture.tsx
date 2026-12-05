@@ -58,14 +58,16 @@ w.liveTracks = () =>
     .flatMap((stream: MediaStream) => stream.getTracks())
     .filter((track: MediaStreamTrack) => track.readyState === "live").length;
 
-const keyFile = "/home/joan/.config/kelpmux/openai-key";
+const keyFile = "/home/you/.config/kelpmux/openai-key";
 const statuses: Record<string, any> = {
   off: {
     available: false,
     reason:
-      "dictation is off: set dictation.openai_key_file in the KelpMux configuration (kelpmux config path)",
+      "dictation is off: set dictation.openai_key_file or dictation.openai_key_command in the KelpMux configuration (kelpmux config path)",
     provider: "openai",
+    key_source: null,
     key_file: null,
+    key_command: null,
     model: "gpt-4o-transcribe",
     language: null,
     max_bytes: 25000000,
@@ -75,7 +77,9 @@ const statuses: Record<string, any> = {
     available: false,
     reason: `the OpenAI key file ${keyFile} is open to other users (mode 0644); make it private with chmod 600`,
     provider: "openai",
+    key_source: "file",
     key_file: keyFile,
+    key_command: null,
     model: "gpt-4o-transcribe",
     language: "en",
     max_bytes: 25000000,
@@ -85,9 +89,30 @@ const statuses: Record<string, any> = {
     available: true,
     reason: null,
     provider: "openai",
+    key_source: "file",
     key_file: keyFile,
+    key_command: null,
     model: "gpt-4o-mini-transcribe",
     language: "en",
+    max_bytes: 25000000,
+    max_seconds: 300,
+  },
+  // The key decrypted by a command: the status names the command only.
+  command: {
+    available: true,
+    reason: null,
+    provider: "openai",
+    key_source: "command",
+    key_file: null,
+    key_command: [
+      "/usr/local/bin/sops",
+      "--decrypt",
+      "--extract",
+      '["api_key"]',
+      "/home/you/.config/kelpmux/openai-key.enc.yaml",
+    ],
+    model: "gpt-4o-transcribe",
+    language: null,
     max_bytes: 25000000,
     max_seconds: 300,
   },

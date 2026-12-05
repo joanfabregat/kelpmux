@@ -41,6 +41,9 @@ const MAX_BYTES: u64 = 64 * 1024;
 pub const MAX_EXTRA_ROOTS: usize = 16;
 /// Longest accepted path, in bytes.
 const MAX_PATH: usize = 4096;
+/// Most elements of `dictation.openai_key_command` (the program and its
+/// arguments).
+pub const MAX_COMMAND_ARGS: usize = 32;
 /// The file's name in its folder.
 pub const FILE_NAME: &str = "config.toml";
 /// Where the reference lives, written at the top of the default file.
@@ -61,6 +64,9 @@ pub enum Kind {
     Text,
     /// A file path: absolute or starting with `~/`; empty leaves it unset.
     File,
+    /// A program and its arguments, run without a shell: a list of strings;
+    /// empty leaves it unset.
+    Command,
 }
 impl Kind {
     fn label(self) -> &'static str {
@@ -71,6 +77,7 @@ impl Kind {
             Self::PortRange => "port range (string, `FIRST-LAST`)",
             Self::Text => "string",
             Self::File => "file path (string)",
+            Self::Command => "command (list of strings: the program, then its arguments)",
         }
     }
 }
@@ -121,7 +128,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ),
     (
         "dictation",
-        "Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` is set. The bridge reads the API key from that file for each transcription and sends it to `api.openai.com` only: never to the browser, the web relay, another file or a log. These keys are edited here only, never from the web client.",
+        "Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` or `dictation.openai_key_command` is set. The bridge reads the API key from that file, or runs that command, for each transcription, and sends the key to `api.openai.com` only: never to the browser, the web relay, another file or a log. These keys are edited here only, never from the web client.",
     ),
 ];
 
@@ -251,8 +258,19 @@ pub const KEYS: &[Key] = &[
         kind: Kind::File,
         default: "\"\"",
         example: Some("\"~/.config/kelpmux/openai-key\""),
-        doc: "The file holding the OpenAI API key, alone on its first line. It must be a regular file (not a symbolic link) owned by you, with no permissions for group or others (`chmod 600`); otherwise the web client shows no microphone and Settings, **Dictation** says why. Empty turns dictation off.",
+        doc: "The file holding the OpenAI API key, alone on its first line. It must be a regular file (not a symbolic link) owned by you, with no permissions for group or others (`chmod 600`); otherwise the web client shows no microphone and Settings, **Dictation** says why. Empty, with `dictation.openai_key_command` empty too, turns dictation off. Set this or `dictation.openai_key_command`, not both.",
         applies: "Immediately: the web client asks again when the configuration changes, and every transcription reads the file again.",
+    },
+    Key {
+        section: "dictation",
+        name: "openai_key_command",
+        kind: Kind::Command,
+        default: "[]",
+        example: Some(
+            "[\"/usr/local/bin/sops\", \"--decrypt\", \"--extract\", '[\"api_key\"]', \"/home/you/.config/kelpmux/openai-key.enc.yaml\"]",
+        ),
+        doc: "A command that prints the OpenAI API key on its first non-empty line, so the key can stay encrypted at rest (with SOPS, say): the program, then its arguments, at most 32 strings of at most 4096 bytes. It runs without a shell: the arguments are passed as written, with no `~`, `$VAR`, quote or wildcard expansion. The program is an absolute path, a path starting with `~/`, or a name looked up in the web bridge's `PATH`. It runs for each transcription, with the web bridge's environment and no input, and is killed after 20 seconds; its output is never logged or shown, and an error quotes at most the first line of its error output (200 characters, without words containing `sk-` or `*`). The status the web client asks for only checks that the program exists, without running it. Set this or `dictation.openai_key_file`, not both.",
+        applies: "Immediately: the next transcription runs it.",
     },
     Key {
         section: "dictation",
@@ -569,12 +587,23 @@ pub struct Config {
 /// The transcription model used when `dictation.model` is empty.
 pub const DEFAULT_DICTATION_MODEL: &str = "gpt-4o-transcribe";
 
-/// The `[dictation]` table, checked. The key file is only named here: the
-/// web bridge checks and reads it when it needs the key (`web_dictation`).
+/// Where the OpenAI API key comes from (`[dictation]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictationKey {
+    /// `openai_key_file`, `~` expanded.
+    File(PathBuf),
+    /// `openai_key_command`: the program (`~/` expanded; a name without `/`
+    /// is looked up in `PATH`), then its arguments as written.
+    Command(Vec<String>),
+}
+
+/// The `[dictation]` table, checked. The key file or command is only named
+/// here: the web bridge checks and reads it when it needs the key
+/// (`web_dictation`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictationSettings {
     /// `None`: dictation is off.
-    pub key_file: Option<PathBuf>,
+    pub key: Option<DictationKey>,
     pub model: String,
     /// `None`: the model detects the language.
     pub language: Option<String>,
@@ -582,7 +611,7 @@ pub struct DictationSettings {
 impl Default for DictationSettings {
     fn default() -> Self {
         Self {
-            key_file: None,
+            key: None,
             model: DEFAULT_DICTATION_MODEL.into(),
             language: None,
         }
@@ -1102,31 +1131,115 @@ pub fn validate(text: &str, env: &Env) -> std::result::Result<Config, Vec<Diagno
     })
 }
 
+/// A problem with a value: where it is, and what is wrong.
+type Problem = (Option<Range<usize>>, String);
+
+/// Checks `dictation.openai_key_command`: a program first (an absolute
+/// path, a path starting with `~/`, expanded, or a name without `/` looked
+/// up in `PATH`), then its arguments as written; at most
+/// [`MAX_COMMAND_ARGS`] elements of at most [`MAX_PATH`] bytes, without
+/// NUL. An empty list leaves it unset (`Ok(None)`). Errors carry the span
+/// of the element at fault.
+fn key_command(
+    values: &[(String, Option<Range<usize>>)],
+    home: &Path,
+) -> std::result::Result<Option<Vec<String>>, Problem> {
+    const KEY: &str = "`dictation.openai_key_command`";
+    let Some((program, program_span)) = values.first() else {
+        return Ok(None);
+    };
+    if values.len() > MAX_COMMAND_ARGS {
+        return Err((
+            values[MAX_COMMAND_ARGS].1.clone(),
+            format!(
+                "{KEY} holds at most {MAX_COMMAND_ARGS} elements (the program and its arguments)"
+            ),
+        ));
+    }
+    for (value, span) in values {
+        if value.len() > MAX_PATH {
+            return Err((
+                span.clone(),
+                format!("{KEY}: an element is longer than {MAX_PATH} bytes"),
+            ));
+        }
+        if value.contains('\0') {
+            return Err((
+                span.clone(),
+                format!("{KEY}: an element contains a NUL character"),
+            ));
+        }
+    }
+    let program = if program.is_empty() {
+        return Err((
+            program_span.clone(),
+            format!("{KEY} must start with the program to run"),
+        ));
+    } else if program.starts_with('~') || program.starts_with('/') {
+        expand(program, home)
+            .map_err(|message| {
+                (
+                    program_span.clone(),
+                    format!("{KEY}: the program {message}"),
+                )
+            })?
+            .display()
+            .to_string()
+    } else if program.contains('/') || program.chars().any(char::is_control) {
+        return Err((
+            program_span.clone(),
+            format!(
+                "{KEY}: the program must be an absolute path, a path starting with `~/`, or a name looked up in PATH (without `/` or control characters)"
+            ),
+        ));
+    } else {
+        program.clone()
+    };
+    Ok(Some(
+        std::iter::once(program)
+            .chain(values[1..].iter().map(|(value, _)| value.clone()))
+            .collect(),
+    ))
+}
+
 /// Checks the `[dictation]` values collected by [`check_table`]. Whether
-/// the key file exists and is private is checked when it is used, not
-/// here: it may be created after the configuration names it.
+/// the key file exists and is private, or the command's program exists,
+/// is checked when it is used, not here: it may be created after the
+/// configuration names it.
 fn check_dictation(
     strings: &Strings,
     home: &Path,
     error: &mut impl FnMut(Option<Range<usize>>, &str, String),
 ) -> DictationSettings {
-    let text = |name: &str| {
+    let values = |name: &str| {
         strings
             .iter()
             .find(|(key, _)| key.section == "dictation" && key.name == name)
-            .and_then(|(_, values)| values.first().cloned())
-            .filter(|(v, _)| !v.is_empty())
+            .map(|(_, values)| values.as_slice())
+            .unwrap_or_default()
     };
+    let text = |name: &str| values(name).first().cloned().filter(|(v, _)| !v.is_empty());
     let mut settings = DictationSettings::default();
     if let Some((written, span)) = text("openai_key_file") {
         match expand(&written, home) {
-            Ok(path) => settings.key_file = Some(path),
+            Ok(path) => settings.key = Some(DictationKey::File(path)),
             Err(message) => error(
                 span,
                 "dictation.openai_key_file",
                 format!("`dictation.openai_key_file` {message}"),
             ),
         }
+    }
+    let command = values("openai_key_command");
+    match key_command(command, home) {
+        Ok(None) => {}
+        Ok(Some(_)) if text("openai_key_file").is_some() => error(
+            command[0].1.clone(),
+            "dictation.openai_key_command",
+            "set `dictation.openai_key_file` or `dictation.openai_key_command`, not both".into(),
+        ),
+        Ok(Some(argv)) => settings.key = Some(DictationKey::Command(argv)),
+        Err((span, message)) => error(span, "dictation.openai_key_command", message),
     }
     if let Some((model, span)) = text("model") {
         if dictation_model_valid(&model) {
@@ -1774,7 +1887,7 @@ fn check_table(
                 Some(value) => strings.push((key, vec![(value.to_owned(), item.span())])),
                 None => error(item.span().or(key_span), Some(path.clone()), mistyped()),
             },
-            Kind::FolderList => match item.as_array() {
+            Kind::FolderList | Kind::Command => match item.as_array() {
                 Some(array) => {
                     let mut values = Vec::new();
                     for value in array.iter() {
@@ -1890,6 +2003,12 @@ pub fn schema() -> Json {
                 "uniqueItems": true,
             }),
             Kind::Text | Kind::File => json!({ "type": "string", "maxLength": MAX_PATH }),
+            Kind::Command => json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string", "minLength": 1 }],
+                "items": { "type": "string", "maxLength": MAX_PATH },
+                "maxItems": MAX_COMMAND_ARGS,
+            }),
         };
         value["description"] = json!(format!("{} Applies: {}", key.doc, key.applies));
         value["default"] = toml_json(key.default);
@@ -2050,7 +2169,8 @@ pub fn changes(params: &Json) -> std::result::Result<Vec<Change>, String> {
     object
         .iter()
         .map(|(name, value)| {
-            // `[github]` names programs this account runs: it is edited in
+            // `[github]` and `[dictation]` name programs this account runs
+            // and where its keys are: they are edited in
             // the file only, never from a browser.
             let key = key(name)
                 .filter(|key| matches!(key.kind, Kind::Folder | Kind::FolderList | Kind::PortRange))
@@ -3091,11 +3211,11 @@ mod tests {
         // Absent: off, with the default model.
         let config = validate("", &env(home)).unwrap();
         assert_eq!(config.dictation, DictationSettings::default());
-        assert_eq!(config.dictation.key_file, None);
+        assert_eq!(config.dictation.key, None);
         assert_eq!(config.dictation.model, "gpt-4o-transcribe");
         // Empty strings leave every key unset.
         let config = validate(
-            "[dictation]\nopenai_key_file = \"\"\nmodel = \"\"\nlanguage = \"\"\n",
+            "[dictation]\nopenai_key_file = \"\"\nopenai_key_command = []\nmodel = \"\"\nlanguage = \"\"\n",
             &env(home),
         )
         .unwrap();
@@ -3108,7 +3228,9 @@ mod tests {
         assert_eq!(
             config.dictation,
             DictationSettings {
-                key_file: Some("/home/u/.config/kelpmux/openai-key".into()),
+                key: Some(DictationKey::File(
+                    "/home/u/.config/kelpmux/openai-key".into()
+                )),
                 model: "gpt-4o-mini-transcribe".into(),
                 language: Some("fr".into()),
             }
@@ -3145,7 +3267,117 @@ mod tests {
         let text = template();
         assert!(text.contains("[dictation]"), "{text}");
         assert!(text.contains("# openai_key_file = \"\""), "{text}");
+        assert!(text.contains("# openai_key_command = []"), "{text}");
         assert!(validate(&text, &env(home)).is_ok());
+    }
+
+    #[test]
+    fn dictation_key_commands_are_checked() {
+        let home = Path::new("/home/u");
+        let command = |toml: &str| {
+            validate(
+                &format!("[dictation]\nopenai_key_command = {toml}\n"),
+                &env(home),
+            )
+            .map(|config| config.dictation.key)
+        };
+        // The documented SOPS form, as written.
+        let sops = "[\"/usr/local/bin/sops\", \"-d\", \"--extract\", '[\"stringData\"][\"apiKey\"]', \"/home/u/.local/state/openai/api.enc.yaml\"]";
+        assert_eq!(
+            command(sops).unwrap(),
+            Some(DictationKey::Command(vec![
+                "/usr/local/bin/sops".into(),
+                "-d".into(),
+                "--extract".into(),
+                "[\"stringData\"][\"apiKey\"]".into(),
+                "/home/u/.local/state/openai/api.enc.yaml".into(),
+            ]))
+        );
+        // `~/` is expanded in the program only (there is no shell); a name
+        // is looked up in PATH when it runs.
+        assert_eq!(
+            command("[\"~/bin/openai-key\", \"~/x\"]").unwrap(),
+            Some(DictationKey::Command(vec![
+                "/home/u/bin/openai-key".into(),
+                "~/x".into()
+            ]))
+        );
+        assert_eq!(
+            command("[\"pass\", \"show\", \"openai\"]").unwrap(),
+            Some(DictationKey::Command(vec![
+                "pass".into(),
+                "show".into(),
+                "openai".into()
+            ]))
+        );
+        // Empty leaves it unset.
+        assert_eq!(command("[]").unwrap(), None);
+        // The program need not exist yet: the bridge checks it when used.
+        assert!(command("[\"/nonexistent/program\"]").is_ok());
+
+        let problem = |toml: &str| {
+            messages(&format!("[dictation]\nopenai_key_command = {toml}\n")).join("\n")
+        };
+        for (toml, expected) in [
+            (
+                "\"sops -d key.yaml\"",
+                "2:22: `dictation.openai_key_command` must be a command (list of strings",
+            ),
+            (
+                "[\"\", \"-d\"]",
+                "2:23: `dictation.openai_key_command` must start with the program",
+            ),
+            (
+                "[\"bin/sops\"]",
+                "2:23: `dictation.openai_key_command`: the program must be an absolute path",
+            ),
+            (
+                "[\"/usr/bin/../bin/sops\"]",
+                "2:23: `dictation.openai_key_command`: the program must not contain `..`",
+            ),
+            (
+                "[\"~root/bin/sops\"]",
+                "2:23: `dictation.openai_key_command`: the program only `~` and `~/…` are expanded",
+            ),
+            (
+                "[\"sops\", 3]",
+                "2:31: `dictation.openai_key_command` must be a command",
+            ),
+            (
+                "[\"sops\", \"a\\u0000b\"]",
+                "2:31: `dictation.openai_key_command`: an element contains a NUL character",
+            ),
+        ] {
+            let found = problem(toml);
+            assert!(found.contains(expected), "{toml}: {found}");
+        }
+        let long = format!("[\"sops\", \"{}\"]", "x".repeat(MAX_PATH + 1));
+        assert!(problem(&long).contains("longer than 4096 bytes"));
+        let many = format!("[{}]", vec!["\"a\""; MAX_COMMAND_ARGS + 1].join(", "));
+        let found = problem(&many);
+        assert!(found.contains("at most 32 elements"), "{found}");
+        // A file and a command: one or the other, with the position.
+        let both = messages(
+            "[dictation]\nopenai_key_file = \"~/.config/kelpmux/openai-key\"\nopenai_key_command = [\"/usr/local/bin/sops\", \"-d\", \"/k\"]\n",
+        );
+        assert!(
+            both.iter().any(|p| p.starts_with(
+                "3:23: set `dictation.openai_key_file` or `dictation.openai_key_command`, not both"
+            )),
+            "{both:?}"
+        );
+        // The web client cannot set it, as a list or otherwise.
+        for value in [json!(["/bin/sh", "-c", "id"]), json!("/bin/sh")] {
+            assert!(
+                changes(&json!({ "dictation.openai_key_command": value })).is_err(),
+                "{value}"
+            );
+        }
+        // The schema describes it as a bounded list.
+        let schema = schema();
+        let property = &schema["properties"]["dictation"]["properties"]["openai_key_command"];
+        assert_eq!(property["type"], "array");
+        assert_eq!(property["maxItems"], MAX_COMMAND_ARGS);
     }
 
     #[test]
