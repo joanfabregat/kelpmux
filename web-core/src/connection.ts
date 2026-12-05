@@ -248,9 +248,11 @@ export class Session {
           "-o",
           "IPQoS=none",
           "-o",
-          // zlib on the SSH channel (#157): updates are repetitive JSON
-          // that compresses more than tenfold, worth its CPU on slow links.
-          "Compression=yes",
+          // No compression (#157): compressed sizes would let whoever sees
+          // the ciphertext and can put chosen text on a shown terminal learn
+          // about the rest of the screen (CRIME). The slow-link capabilities
+          // already cut the traffic tenfold or more.
+          "Compression=no",
           "-o",
           "ConnectionAttempts=1",
           "-o",
