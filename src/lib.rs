@@ -111,6 +111,7 @@ pub mod native {
     pub mod vitals;
     pub mod web_assets;
     pub mod web_bridge;
+    pub mod web_dictation;
     pub mod web_git;
     pub mod web_git_history;
     pub mod web_github;

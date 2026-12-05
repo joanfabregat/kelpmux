@@ -27,6 +27,9 @@ test("prefix keys follow the TUI's default bindings", () => {
   assert.equal(key("B", { ctrlKey: true }), "send-prefix");
   assert.equal(key("x", { ctrlKey: true }), null);
   assert.equal(key("q"), null);
+  // Dictation, in the browser only.
+  assert.equal(key("m"), "dictate");
+  assert.equal(key("M", { shiftKey: true }), null);
   assert.equal(key("constructor"), null);
 });
 

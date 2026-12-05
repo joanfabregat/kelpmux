@@ -1,0 +1,75 @@
+/* Dictation (Dictation.tsx): the microphone in a terminal's header and on
+ * the touch key bar. The microphone always shows; recording, a red
+ * rounded outline holds a red dot and the elapsed time before it;
+ * transcribing, the same outline in the accent colour holds a spinner and
+ * the recording's length, so stopping does not move the header. */
+button.dictation-btn[data-dictation="recording"],
+button.dictation-btn[data-dictation="transcribing"] {
+  gap: 4px;
+  width: auto;
+  padding: 0 6px;
+  font: 500 var(--fs-xs) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+/* An outline, not a fill: the microphone stays visible. */
+button.dictation-btn[data-dictation="recording"] {
+  border-color: var(--st-failed);
+  color: var(--st-failed);
+}
+button.dictation-btn[data-dictation="starting"] {
+  color: var(--text-3);
+}
+button.dictation-btn[data-dictation="transcribing"] {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+button.dictation-btn[data-dictation="transcribing"]:disabled {
+  opacity: 1;
+}
+/* The dot and the spinner take the same room. */
+.dictation-lead {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+.dictation-time {
+  min-width: 4ch;
+  text-align: right;
+}
+.dictation-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--st-failed);
+  animation: dictation-pulse 1.2s ease-in-out infinite;
+}
+@keyframes dictation-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictation-dot,
+  .dictation-lead .spin {
+    animation: none;
+  }
+}
+/* On the key bar, between the keys and the keyboard toggle. */
+button.key-bar-dictation {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+button.key-bar-dictation[aria-pressed="true"] {
+  border-color: var(--st-failed);
+  background: var(--surface-3);
+  color: var(--st-failed);
+}
+button.key-bar-dictation[data-dictation="transcribing"] {
+  border-color: var(--accent-text);
+  background: var(--surface-3);
+}

@@ -23,6 +23,7 @@ export const shortcuts: readonly (readonly [string, string])[] = [
   ["Ctrl-B u", "Parked terminals"],
   ["Ctrl-B s", "Move the focused terminal"],
   ["Ctrl-B x", "Close the focused terminal (confirmed)"],
+  ["Ctrl-B m", "Dictate into the focused terminal (when set up); again to stop, Escape cancels"],
   ["Ctrl-B ,", "Settings"],
   ["Ctrl-B ?", "Help"],
   ["Ctrl-B d", "Disconnect this browser"],

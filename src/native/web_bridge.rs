@@ -18,10 +18,12 @@
 //! operations (`environments`) start and stop a project's declared
 //! environments in panes of their own, only on the browser's explicit
 //! request, and run deploy environments' `status` scripts on threads of
-//! their own. The `github_*` operations (`web_github`) are the one place
-//! it reaches the network: as this user, to GitHub's API and to clone a
-//! repository the user picked into a project's folder; the browser gets
-//! public metadata only.
+//! their own. The `github_*` operations (`web_github`) reach the network as
+//! this user, to GitHub's API and to clone a repository the user picked
+//! into a project's folder; the browser gets public metadata only. The
+//! dictation operations (`web_dictation`) send a clip the user recorded to
+//! OpenAI's transcription API with the key file `[dictation]` names; the
+//! browser gets the transcript, never the key.
 //!
 //! Its operations use KelpServer's stream session API on a separate,
 //! short-lived stream connection each (`session`), never the composed UI's
@@ -34,7 +36,7 @@ use super::{
     session::{Session, request_id},
     status,
     stream::{self, ClosedSession, Event, Request},
-    user_config, web_git, web_git_history, web_github, web_history, web_repos,
+    user_config, web_dictation, web_git, web_git_history, web_github, web_history, web_repos,
 };
 use crate::Result;
 use serde_json::{Value, json};
@@ -100,8 +102,13 @@ pub const API_VERSION: u64 = 3;
 /// from threads of their own, and archive, restore and delete run as
 /// detached `kelpmux project` jobs that outlive the connection. Minor 12:
 /// closed entries carry `created_at`, the terminal's opening time in unix
-/// seconds; History uses it to bound matching.
-pub const API_MINOR: u64 = 12;
+/// seconds; History uses it to bound matching. Minor 13 added `dictation`:
+/// `dictation_status`, `dictation_transcribe` (a clip the browser uploaded
+/// with the stream's upload requests, sent to OpenAI on a thread of its
+/// own), `dictation_discard` (such a clip removed unsent) and
+/// `dictation_result`, answered when the transcription is done or after a
+/// few seconds (`web_dictation`).
+pub const API_MINOR: u64 = 13;
 /// Largest accepted `Web` request, in bytes of JSON.
 const REQUEST_LIMIT: usize = 65536;
 /// Largest request identifier a browser can represent exactly.
@@ -200,6 +207,7 @@ struct Api {
     git: web_git::Worker,
     history: web_history::Worker,
     github: Option<web_github::GitHub>,
+    dictation: web_dictation::Dictation,
 }
 
 fn pane(value: &Value) -> Result<u64> {
@@ -383,6 +391,9 @@ impl Api {
             "closed" => self.closed(),
             "restore" => self.restore(p),
             "config" | "config_set" => config_request(self.config.as_deref(), method, p),
+            "dictation_status" => Ok(self.dictation.status()),
+            "dictation_transcribe" => self.dictation.transcribe(p),
+            "dictation_discard" => self.dictation.discard(p),
             "projects" => self.project_panes(),
             "project_move" => self.project_move(p),
             "environment_panes" => Ok(environments::panes(&self.state, &self.runtime()?.0)),
@@ -624,6 +635,15 @@ impl Api {
             .collect::<Option<Vec<_>>>()
             .ok_or("each repository must be a string")?;
         self.github_service()?.state_request(repos, reply)
+    }
+    /// `dictation_result {"job": n}`: `reply` answers when the
+    /// transcription is done, or after a few seconds with `{"done": false}`.
+    fn dictation_result(
+        &self,
+        p: &Value,
+        reply: Box<dyn FnOnce(std::result::Result<Value, String>) + Send>,
+    ) -> Result<()> {
+        self.dictation.result(p, reply)
     }
     /// Queues a project's Git facts (`web_git`): `{"project": id}` (or
     /// `scratch`), with `files: true` to list changed files and `fresh:
@@ -1074,7 +1094,19 @@ const OPERATIONS: &[&str] = &[
     "github",
     "git_history",
     "archive",
+    "dictation",
 ];
+
+/// Dictation for this bridge, reading `[dictation]` from the live user
+/// configuration.
+fn dictation_service(config: Option<Arc<user_config::Live>>) -> web_dictation::Dictation {
+    web_dictation::Dictation::new(Arc::new(move || {
+        config
+            .as_deref()
+            .and_then(user_config::Live::config)
+            .map(|c| c.dictation)
+    }))
+}
 
 /// The GitHub integration of this bridge, reading `[github]` from the live
 /// user configuration.
@@ -1420,6 +1452,7 @@ pub fn run(socket: &Path, state: &Path) -> Result<()> {
     let socket = socket.to_owned();
     let state = state.to_owned();
     let github = Some(github_service(config.clone()));
+    let dictation = dictation_service(config.clone());
     std::thread::spawn(move || {
         let mut monitor = status::Monitor::default();
         // Prime one bounded sample so opening the status view need not wait
@@ -1439,6 +1472,7 @@ pub fn run(socket: &Path, state: &Path) -> Result<()> {
             git: web_git::Worker::start(),
             history: web_history::Worker::start(),
             github,
+            dictation,
         };
         let mut initialized = greeted;
         let mut last_id = 0;
@@ -1517,15 +1551,20 @@ pub fn run(socket: &Path, state: &Path) -> Result<()> {
                         Ok(()) => continue,
                         Err(error) => Err(error),
                     }
-                } else if matches!(method, "git" | "conversations" | "github_state") {
+                } else if matches!(
+                    method,
+                    "git" | "conversations" | "github_state" | "dictation_result"
+                ) {
                     // Answered by a Git or the History worker thread when
                     // ready, so a slow repository or a large transcript
                     // folder never holds up the other operations; GitHub's
-                    // repository facts likewise, from their own thread.
+                    // repository facts likewise, from their own thread, and
+                    // a transcription's result from a thread waiting for it.
                     let replies = sender.clone();
                     let submit = match method {
                         "git" => Api::git,
                         "conversations" => Api::conversations,
+                        "dictation_result" => Api::dictation_result,
                         _ => Api::github_state,
                     };
                     match submit(
