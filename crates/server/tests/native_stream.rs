@@ -957,10 +957,20 @@ struct Observer {
     updates: usize,
     snapshots: usize,
     patches: usize,
+    /// The `sequence` of each update (`update-acks`) and when it arrived.
+    sequences: Vec<(u64, Instant)>,
+    /// Opted in to `screen-edits`.
+    edits_enabled: bool,
+    /// `screen-edits` messages applied.
+    edits: usize,
     socket: UnixStream,
 }
 impl Observer {
     fn connect(daemon: &Daemon, binary: bool, panes: Vec<u64>) -> Self {
+        Self::connect_with(daemon, binary, false, panes)
+    }
+    /// With `edits`, also opts in to `screen-edits`.
+    fn connect_with(daemon: &Daemon, binary: bool, edits: bool, panes: Vec<u64>) -> Self {
         let mut socket = daemon.socket();
         let mut reader = socket.try_clone().unwrap();
         let keep = socket.try_clone().unwrap();
@@ -987,6 +997,9 @@ impl Observer {
             updates: 0,
             snapshots: 0,
             patches: 0,
+            edits: 0,
+            edits_enabled: edits,
+            sequences: Vec::new(),
             socket: keep,
         };
         let ServerRecord::Message(ServerMessage::Stream(Event::Welcome { capabilities, .. })) =
@@ -998,8 +1011,12 @@ impl Observer {
             panic!("expected welcome");
         };
         assert!(capabilities.iter().any(|c| c == screens::CAPABILITY));
+        assert!(capabilities.iter().any(|c| c == screens::EDITS_CAPABILITY));
         if binary {
             send(Request::BinaryScreens { enabled: true });
+        }
+        if edits {
+            send(Request::ScreenEdits { enabled: true });
         }
         send(Request::Subscribe { panes });
         observer
@@ -1018,6 +1035,9 @@ impl Observer {
         match record {
             ServerRecord::Message(ServerMessage::Stream(Event::Update(update))) => {
                 self.updates += 1;
+                if let Some(sequence) = update.sequence {
+                    self.sequences.push((sequence, Instant::now()));
+                }
                 if update.binary_screens {
                     assert!(self.binary, "binary screens without opting in");
                     assert!(update.snapshots.is_empty() && update.patches.is_empty());
@@ -1052,6 +1072,13 @@ impl Observer {
                             self.patches += 1;
                             self.screens.insert(patch.pane, next);
                         }
+                        screens::ScreenMessage::Edit(edit) => {
+                            assert!(self.edits_enabled, "an edit without opting in");
+                            let next = edit.apply(&self.screens[&edit.pane]).unwrap();
+                            stream::validate(&next).unwrap();
+                            self.edits += 1;
+                            self.screens.insert(edit.pane, next);
+                        }
                     }
                 }
             }
@@ -1066,27 +1093,34 @@ impl Observer {
         self.screens.get(&pane).map(|snapshot| &snapshot.screen)
     }
 }
-/// Pump both observers until both show the same quiet screen of `pane`
+/// Pump the observers until all show the same quiet screen of `pane`
 /// satisfying `predicate`.
-fn converge(a: &mut Observer, b: &mut Observer, pane: u64, predicate: impl Fn(&Screen) -> bool) {
+fn converge(observers: &mut [&mut Observer], pane: u64, predicate: impl Fn(&Screen) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut quiet = 0;
     loop {
-        let progressed = a.pump(Duration::from_millis(40)) | b.pump(Duration::from_millis(40));
+        let mut progressed = false;
+        for observer in observers.iter_mut() {
+            progressed |= observer.pump(Duration::from_millis(40));
+        }
         quiet = if progressed { 0 } else { quiet + 1 };
+        let first = observers[0].screen(pane);
         if quiet >= 5
-            && !a.pending
-            && !b.pending
-            && a.screen(pane).is_some_and(&predicate)
-            && a.screen(pane) == b.screen(pane)
+            && observers.iter().all(|observer| !observer.pending)
+            && first.is_some_and(&predicate)
+            && observers
+                .iter()
+                .all(|observer| observer.screen(pane) == first)
         {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "screens did not converge:\nA {:?}\nB {:?}",
-            a.screen(pane).map(text),
-            b.screen(pane).map(text)
+            "screens did not converge:\n{:?}",
+            observers
+                .iter()
+                .map(|observer| observer.screen(pane).map(text))
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -1096,6 +1130,8 @@ fn binary_screens_decode_to_the_screens_json_clients_receive() {
     let daemon = Daemon::start();
     let mut json = Observer::connect(&daemon, false, vec![1]);
     let mut binary = Observer::connect(&daemon, true, vec![1]);
+    // `screen-edits`: the same screens, sent as edits.
+    let mut edits = Observer::connect_with(&daemon, true, true, vec![1]);
     let mut control = daemon.peer();
     control.lease(1, false);
     // Colours, a hyperlink, wide and combining characters.
@@ -1105,32 +1141,39 @@ fn binary_screens_decode_to_the_screens_json_clients_receive() {
             .as_bytes()
             .to_vec(),
     });
-    converge(&mut json, &mut binary, 1, |s| {
+    converge(&mut [&mut json, &mut binary, &mut edits], 1, |s| {
         text(s).contains("MARK_ONE")
             && s.cells.iter().any(|c| c.width == 2)
             && s.cells.iter().any(|c| c.hyperlink.is_some())
     });
-    // Small changes arrive as row patches.
+    // Small changes arrive as row patches, or edits.
     control.send(Request::Input {
         pane: 1,
         bytes: b"echo MARK_TWO\n".to_vec(),
     });
-    converge(&mut json, &mut binary, 1, |s| text(s).contains("MARK_TWO"));
+    converge(&mut [&mut json, &mut binary, &mut edits], 1, |s| {
+        text(s).contains("MARK_TWO")
+    });
     assert!(binary.patches > 0, "no binary patch was exercised");
+    assert!(edits.edits > 0, "no edit was exercised");
+    assert_eq!(binary.edits + edits.patches, 0);
     // A resize produces a full snapshot.
-    let before = binary.snapshots;
+    let before = (binary.snapshots, edits.snapshots);
     control.send(Request::Resize {
         pane: 1,
         cols: 160,
         rows: 50,
     });
-    converge(&mut json, &mut binary, 1, |s| s.cols == 160 && s.rows == 50);
-    assert!(binary.snapshots > before);
-    // Backpressure: the binary client stops reading while a large pane
-    // changes continuously. Its socket fills, so the server keeps replacing
-    // its one pending update (with snapshots) instead of queueing every
-    // frame. The JSON client unsubscribes meanwhile so that the server's
-    // frame rate does not depend on JSON encoding of the large pane.
+    converge(&mut [&mut json, &mut binary, &mut edits], 1, |s| {
+        s.cols == 160 && s.rows == 50
+    });
+    assert!(binary.snapshots > before.0 && edits.snapshots > before.1);
+    // Backpressure: the binary clients stop reading while a large pane
+    // changes continuously. Their sockets fill, so the server keeps
+    // replacing their one pending update, built against what each was last
+    // sent, instead of queueing every frame. The JSON client unsubscribes
+    // meanwhile so that the server's frame rate does not depend on JSON
+    // encoding of the large pane.
     json.send(Request::Subscribe { panes: vec![] });
     control.send(Request::Resize {
         pane: 1,
@@ -1142,21 +1185,118 @@ fn binary_screens_decode_to_the_screens_json_clients_receive() {
         bytes: b"l=abcdefghijklmnopqrstuvwxyz0123456789; l=$l$l$l$l$l$l$l$l$l$l; i=0; end=$(($(date +%s) + 2)); while [ \"$(date +%s)\" -lt \"$end\" ]; do printf '\\033[3%dm%d %s\\033[0m\\n' $((i % 8)) \"$i\" \"$l\"; i=$((i+1)); done; echo MARK_''DONE\n".to_vec(),
     });
     let binary_before = binary.updates;
+    let edits_before = edits.updates;
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(3000) {
         json.pump(Duration::from_millis(20));
     }
     json.send(Request::Subscribe { panes: vec![1] });
-    converge(&mut json, &mut binary, 1, |s| {
+    converge(&mut [&mut json, &mut binary, &mut edits], 1, |s| {
         s.cols == 400 && text(s).contains("MARK_DONE")
     });
     // The output (1–2 s, 30 frames a second) ended while paused; a client
     // without replacement would receive every frame.
-
-    let received = binary.updates - binary_before;
-    assert!(
-        received < 20,
-        "the paused client received {received} updates; expected coalescing"
-    );
+    for received in [binary.updates - binary_before, edits.updates - edits_before] {
+        assert!(
+            received < 20,
+            "a paused client received {received} updates; expected coalescing"
+        );
+    }
     assert!(json.snapshots == 0 && json.patches == 0);
+}
+
+/// `update-acks`: a client that stops acknowledging holds at most
+/// `ACK_WINDOW` (2) updates, then gets one more a second; acknowledging
+/// resumes the stream, which ends on the newest screens; acknowledging an
+/// update never sent is refused.
+#[test]
+fn acknowledgements_bound_the_updates_in_flight() {
+    let daemon = Daemon::start();
+    let mut observer = Observer::connect_with(&daemon, true, true, vec![1]);
+    observer.send(Request::UpdateAcks { enabled: true });
+    let mut control = daemon.peer();
+    control.lease(1, false);
+    control.send(Request::Input {
+        pane: 1,
+        bytes: b"end=$(($(date +%s) + 4)); while [ \"$(date +%s)\" -lt \"$end\" ]; do echo tick $$ $(date +%N); done; echo ACKS_''DONE\n".to_vec(),
+    });
+    // No acknowledgement for 2.5 s.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(2500) {
+        observer.pump(Duration::from_millis(20));
+    }
+    let sequences: Vec<u64> = observer.sequences.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        sequences,
+        (1..=sequences.len() as u64).collect::<Vec<_>>(),
+        "sequences count updates"
+    );
+    assert!(
+        (2..=5).contains(&sequences.len()),
+        "{} unacknowledged updates in 2.5 s",
+        sequences.len()
+    );
+    for pair in observer.sequences.windows(2).skip(1) {
+        let gap = pair[1].1 - pair[0].1;
+        assert!(
+            gap >= Duration::from_millis(800),
+            "an update {gap:?} after the last"
+        );
+    }
+    // Acknowledging each update resumes the stream at full rate.
+    let resumed = observer.sequences.len();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut acknowledged = 0;
+    loop {
+        observer.pump(Duration::from_millis(20));
+        if let Some((last, _)) = observer.sequences.last()
+            && *last > acknowledged
+            && !observer.pending
+        {
+            acknowledged = *last;
+            observer.send(Request::UpdateAck {
+                update: acknowledged,
+            });
+        }
+        if observer
+            .screen(1)
+            .is_some_and(|screen| text(screen).contains("ACKS_DONE"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the stream did not resume");
+    }
+    assert!(observer.sequences.len() > resumed);
+    // The screens converge on the server's.
+    let mut json = Observer::connect(&daemon, false, vec![1]);
+    converge(&mut [&mut json], 1, |s| text(s).contains("ACKS_DONE"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while observer.screen(1) != json.screen(1) {
+        observer.pump(Duration::from_millis(20));
+        if let Some((last, _)) = observer.sequences.last()
+            && *last > acknowledged
+        {
+            acknowledged = *last;
+            observer.send(Request::UpdateAck {
+                update: acknowledged,
+            });
+        }
+        assert!(Instant::now() < deadline, "the screens did not converge");
+    }
+    assert!(observer.edits > 0);
+    // Acknowledging an update never sent is refused, like any invalid
+    // request.
+    observer.send(Request::UpdateAck {
+        update: acknowledged + 100,
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(ServerRecord::Message(ServerMessage::Stream(Event::Error { message, .. }))) =
+            observer.records.recv_timeout(Duration::from_millis(100))
+        {
+            assert!(message.contains("not sent"), "{message}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no error");
+    }
 }

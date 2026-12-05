@@ -248,6 +248,12 @@ export class Session {
           "-o",
           "IPQoS=none",
           "-o",
+          // No compression (#157): compressed sizes would let whoever sees
+          // the ciphertext and can put chosen text on a shown terminal learn
+          // about the rest of the screen (CRIME). The slow-link capabilities
+          // already cut the traffic tenfold or more.
+          "Compression=no",
+          "-o",
           "ConnectionAttempts=1",
           "-o",
           "ConnectTimeout=15",
@@ -352,6 +358,7 @@ export class Session {
       this.close();
       return;
     }
+    for (const message of result.send || []) this.send(message);
     for (const event of result.events) {
       if (event.Web) {
         const request = this.pending.get(event.Web.id);

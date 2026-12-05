@@ -230,3 +230,22 @@ Decisions:
 3. **Identity and window.** Same pane, same server run and same process ID (`origin`), at most 2 seconds apart, the window the clients used. Bells of another pane or process, or outside the window, stay separate records.
 4. **Read marks.** The merged record is one notification, so acknowledging it clears the event. An acknowledgement of a bell ID that was merged after the client saw it reaches the merged record (an in-memory map for the server's run, bounded to 64 entries).
 5. **Compatibility.** Additive: a new capability and one optional field, omitted when false. Older clients see fewer bell records, and their own pairing finds nothing to pair; they show the typed notification without its bell. The stream version stays 1.
+
+## Slow links (2026-12-04, #157)
+
+Over a slow link (512 kbit/s, 100 ms each way) a browser fell up to half a minute behind: each update resent all metadata (about 32 KB with 128 notifications), a scroll resent every row, and the server wrote updates as fast as OpenSSH's 2 MiB channel window took them. Three transport options of existing session data fix this, each a capability with its own opt-in. Contract: [native-client-protocol.md](native-client-protocol.md#slow-links-update-delta-screen-edits-update-acks) and [binary-screens.md](binary-screens.md#edits-format-version-2-screen-edits).
+
+| Capability | Session or client UI | Addition |
+| --- | --- | --- |
+| Metadata deltas | Session (transport) | `update_delta {enabled}` (`update-delta`): `Update.delta` names the metadata fields kept from the previous update and gives `panes`, `notifications` and `sessions` as ID lists with only the changed entries. |
+| Screen edits | Session (transport) | `screen_edits {enabled}` (`screen-edits`): binary records of format version 2, whose edits carry scrolled rows as copies and changed cell spans. |
+| Update acknowledgements | Session (transport) | `update_acks {enabled}` and `update_ack {update}` (`update-acks`): `Update.sequence`, and at most two updates unacknowledged; the newest state goes out as each is acknowledged. |
+
+Decisions:
+
+1. **Three opt-ins, stream version 1.** Each saves on its own and can be tested on its own, and a client takes the ones it implements: the browser's client core takes all three, the TUI none. A client sends an opt-in only when the Welcome lists it, so a new client works with an older server.
+2. **Deltas by field and by ID, not a generic JSON patch.** The fields that may be kept are fixed, and the keyed lists are sent in part only when their IDs are unique and fewer than half the entries changed; otherwise the field is sent whole. The client core expands every update back to a whole one, so the shared worker and the windows are unchanged. Screens are not part of the delta: they already have revisions and baselines.
+3. **Updates are built against what was last sent.** The server keeps, per connection, the screens and metadata of the last update it wrote and builds the next update against them, so replacing a pending update (backpressure, an acknowledgement wait) no longer drops the baselines and falls back to snapshots.
+4. **A window of two, with patience.** Two unacknowledged updates keep the link busy while one is applied and bound how stale a slow link's screens are. Acknowledgements travel behind uploads on the same channel, so with the window full one more update goes out per second, up to 64 unacknowledged; download chunks never wait behind an update held for an acknowledgement.
+5. **No compression in the transport.** The web client sets `Compression=no`: compressed sizes would reveal screen content to whoever sees the ciphertext and can put chosen text on a shown terminal (CRIME). With the three options typing costs about 13 KB uncompressed where it cost about 1.2 MB, and on the simulated link compression no longer changed the echo time.
+6. **Compatibility.** Additive: three capabilities, four requests and two optional update fields, omitted unless opted in. The stream version stays 1. A bridge that decodes updates (`kelpmux web-bridge`) must come from a build at least as new as its server's, and the reference client now accepts up to 64 Welcome capabilities, as the server lists 33.

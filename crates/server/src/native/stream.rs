@@ -4,10 +4,13 @@
 //! Send `Hello { version: 1 }` first, then `Subscribe` (replacement set, at most
 //! `MAX_SUBSCRIPTIONS` unique current panes, advertised in Welcome `limits`). Welcome's random server epoch scopes all pane IDs. A new
 //! epoch invalidates every saved baseline/lease, even if numerical IDs repeat.
-//! Every Update includes current bounded metadata, notifications and structured vitals.
+//! Every Update includes current bounded metadata, notifications and structured
+//! vitals, or with `update-delta` what changed since the previous Update.
 //! A snapshot starts revision 1; patches advance exactly one revision and require
-//! the exact delivered baseline. Geometry changes, explicit Resync and backpressure
-//! produce replacement snapshots. Clients must never apply a patch to another epoch.
+//! the exact delivered baseline. Geometry changes, explicit Resync and newly
+//! subscribed panes produce replacement snapshots; updates are built against
+//! what the connection was last sent, so backpressure only replaces the
+//! pending update. Clients must never apply a patch to another epoch.
 //!
 //! Claim/Resize/Input/Paste/Mouse address one pane. Claim is exclusive, explicit
 //! takeover may replace an owner, and release/disconnect restores the server's
@@ -158,6 +161,9 @@ pub const CAPABILITIES: &[&str] = &[
     "files",
     "bell-merge",
     "file-downloads",
+    "update-delta",
+    "screen-edits",
+    "update-acks",
 ];
 /// Aggregate context budget of one multi-pane `search` reply.
 pub const MAX_SEARCH_CONTEXT: usize = 4 * 1024 * 1024;
@@ -300,6 +306,27 @@ pub enum Request {
     /// `host-status`: include the host process/disk snapshot in updates.
     HostStatus {
         enabled: bool,
+    },
+    /// `update-delta`: updates may carry only the metadata that changed
+    /// since the previous update (`Update::delta`).
+    UpdateDelta {
+        enabled: bool,
+    },
+    /// `screen-edits`: binary screen records may have format version 2 and
+    /// carry edits (`kelpclient_protocol::screens::EditPatch`). Only with
+    /// `binary_screens`.
+    ScreenEdits {
+        enabled: bool,
+    },
+    /// `update-acks`: updates carry a `sequence`, which the client
+    /// acknowledges with `update_ack` once it has applied the update; the
+    /// server keeps at most `ACK_WINDOW` updates unacknowledged.
+    UpdateAcks {
+        enabled: bool,
+    },
+    /// `update-acks`: every update up to `update` (a `sequence`) is applied.
+    UpdateAck {
+        update: u64,
     },
     /// `server-lifecycle`: stop the server and every pane process.
     Shutdown {
@@ -545,26 +572,251 @@ pub struct Lease {
     pub pane: PaneId,
     pub owner: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An update. Serialized without the fields its `delta` keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Update {
     pub epoch: String,
     pub subscribed: Vec<PaneId>,
     pub snapshots: Vec<PaneSnapshot>,
     pub patches: Vec<PanePatch>,
+    /// Absent only when `delta` keeps it, as are `leases`, `notifications`
+    /// and `vitals`.
+    #[serde(default)]
     pub panes: Vec<PaneInfo>,
+    #[serde(default)]
     pub leases: Vec<Lease>,
+    #[serde(default)]
     pub notifications: Vec<Notification>,
+    #[serde(default)]
     pub vitals: super::vitals::Vitals,
     /// Only for connections that enabled `session_events`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub sessions: Vec<PaneSession>,
     /// Only for connections that enabled `host_status`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub host: Option<Box<super::status::Snapshot>>,
     /// `binary-screens`: this update's screens follow it as exactly one binary
     /// record, and `snapshots` and `patches` are empty. Omitted when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub binary_screens: bool,
+    /// `update-delta`: this update's metadata is relative to the previous
+    /// update's (see [`UpdateDelta`]). Omitted for a full update.
+    #[serde(default)]
+    pub delta: Option<UpdateDelta>,
+    /// `update-acks`: the update's number, one more than the previous
+    /// update's, for `update_ack`.
+    #[serde(default)]
+    pub sequence: Option<u64>,
+}
+/// `update-delta`: how an update's metadata differs from the previous
+/// update's. A field named in `keep` is unchanged and absent from the
+/// update. For `panes`, `notifications` and `sessions`, an ID list means
+/// the update's field holds only the entries that are new or changed, and
+/// the full list has these IDs (`PaneInfo::id`, `Notification::id`,
+/// `PaneSession::pane`), in this order, taking every other entry from the
+/// previous update. Every other field is complete.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDelta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panes: Option<Vec<PaneId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<PaneId>>,
+}
+impl UpdateDelta {
+    fn keeps(&self, field: &str) -> bool {
+        self.keep.iter().any(|kept| kept == field)
+    }
+}
+impl Serialize for Update {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let kept = |field| self.delta.as_ref().is_some_and(|delta| delta.keeps(field));
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("epoch", &self.epoch)?;
+        map.serialize_entry("subscribed", &self.subscribed)?;
+        map.serialize_entry("snapshots", &self.snapshots)?;
+        map.serialize_entry("patches", &self.patches)?;
+        if !kept("panes") {
+            map.serialize_entry("panes", &self.panes)?;
+        }
+        if !kept("leases") {
+            map.serialize_entry("leases", &self.leases)?;
+        }
+        if !kept("notifications") {
+            map.serialize_entry("notifications", &self.notifications)?;
+        }
+        if !kept("vitals") {
+            map.serialize_entry("vitals", &self.vitals)?;
+        }
+        if !kept("sessions") && !self.sessions.is_empty() {
+            map.serialize_entry("sessions", &self.sessions)?;
+        }
+        if let Some(host) = self.host.as_ref().filter(|_| !kept("host")) {
+            map.serialize_entry("host", host)?;
+        }
+        if self.binary_screens {
+            map.serialize_entry("binary_screens", &true)?;
+        }
+        if let Some(delta) = &self.delta {
+            map.serialize_entry("delta", delta)?;
+        }
+        if let Some(sequence) = self.sequence {
+            map.serialize_entry("sequence", &sequence)?;
+        }
+        map.end()
+    }
+}
+/// The metadata fields an `update-delta` update may keep.
+pub const DELTA_FIELDS: [&str; 6] = [
+    "panes",
+    "leases",
+    "notifications",
+    "vitals",
+    "sessions",
+    "host",
+];
+/// A list sent in part: only when its IDs are unique and fewer than half of
+/// its entries are new or changed.
+fn partial<T: PartialEq + Clone>(
+    previous: &[T],
+    next: &[T],
+    id: impl Fn(&T) -> u64,
+) -> Option<(Vec<u64>, Vec<T>)> {
+    let old: std::collections::BTreeMap<u64, &T> =
+        previous.iter().map(|entry| (id(entry), entry)).collect();
+    let ids: Vec<u64> = next.iter().map(&id).collect();
+    let unique: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    if old.len() != previous.len() || unique.len() != ids.len() {
+        return None;
+    }
+    let changed: Vec<T> = next
+        .iter()
+        .filter(|entry| old.get(&id(entry)) != Some(entry))
+        .cloned()
+        .collect();
+    (changed.len() * 2 < next.len()).then_some((ids, changed))
+}
+/// `update-delta`: `next` (with its screens) as an update relative to
+/// `previous`, the metadata of the update before it. [`expand`] restores
+/// `next`.
+pub fn delta(previous: &Update, next: &Update) -> Update {
+    let mut update = next.clone();
+    let mut delta = UpdateDelta::default();
+    for (field, same) in [
+        ("panes", previous.panes == next.panes),
+        ("leases", previous.leases == next.leases),
+        (
+            "notifications",
+            previous.notifications == next.notifications,
+        ),
+        ("vitals", previous.vitals == next.vitals),
+        ("sessions", previous.sessions == next.sessions),
+        ("host", previous.host == next.host),
+    ] {
+        if same {
+            delta.keep.push(field.into());
+        }
+    }
+    if !delta.keeps("panes") {
+        if let Some((ids, changed)) = partial(&previous.panes, &next.panes, |pane| pane.id) {
+            delta.panes = Some(ids);
+            update.panes = changed;
+        }
+    }
+    if !delta.keeps("notifications") {
+        if let Some((ids, changed)) =
+            partial(&previous.notifications, &next.notifications, |n| n.id)
+        {
+            delta.notifications = Some(ids);
+            update.notifications = changed;
+        }
+    }
+    if !delta.keeps("sessions") {
+        if let Some((ids, changed)) = partial(&previous.sessions, &next.sessions, |s| s.pane) {
+            delta.sessions = Some(ids);
+            update.sessions = changed;
+        }
+    }
+    update.delta = Some(delta);
+    update
+}
+/// `update-delta`: the full update that `update` describes relative to
+/// `previous`, the update before it. An update without `delta` is already
+/// full.
+pub fn expand(previous: &Update, update: &Update) -> Result<Update> {
+    let mut next = update.clone();
+    let Some(delta) = next.delta.take() else {
+        return Ok(next);
+    };
+    if delta
+        .keep
+        .iter()
+        .any(|field| !DELTA_FIELDS.contains(&field.as_str()))
+    {
+        return Err("unknown update delta field".into());
+    }
+    if delta.keeps("panes") {
+        next.panes = previous.panes.clone();
+    }
+    if delta.keeps("leases") {
+        next.leases = previous.leases.clone();
+    }
+    if delta.keeps("notifications") {
+        next.notifications = previous.notifications.clone();
+    }
+    if delta.keeps("vitals") {
+        next.vitals = previous.vitals.clone();
+    }
+    if delta.keeps("sessions") {
+        next.sessions = previous.sessions.clone();
+    }
+    if delta.keeps("host") {
+        next.host = previous.host.clone();
+    }
+    fn fill<T: Clone>(
+        ids: &[u64],
+        previous: &[T],
+        changed: Vec<T>,
+        id: impl Fn(&T) -> u64,
+    ) -> Result<Vec<T>> {
+        let mut changed: std::collections::BTreeMap<u64, T> = changed
+            .into_iter()
+            .map(|entry| (id(&entry), entry))
+            .collect();
+        let old: std::collections::BTreeMap<u64, &T> =
+            previous.iter().map(|entry| (id(entry), entry)).collect();
+        let list = ids
+            .iter()
+            .map(|key| {
+                changed
+                    .remove(key)
+                    .or_else(|| old.get(key).map(|entry| (*entry).clone()))
+                    .ok_or_else(|| "update delta names an unknown entry".into())
+            })
+            .collect::<Result<Vec<T>>>()?;
+        if !changed.is_empty() {
+            return Err("update delta entry outside its list".into());
+        }
+        Ok(list)
+    }
+    if let Some(ids) = &delta.panes {
+        next.panes = fill(ids, &previous.panes, next.panes, |pane| pane.id)?;
+    }
+    if let Some(ids) = &delta.notifications {
+        next.notifications = fill(ids, &previous.notifications, next.notifications, |n| n.id)?;
+    }
+    if let Some(ids) = &delta.sessions {
+        next.sessions = fill(ids, &previous.sessions, next.sessions, |s| s.pane)?;
+    }
+    Ok(next)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

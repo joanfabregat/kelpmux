@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Most capabilities a Welcome may list. Clients before #157 allowed 32;
+/// the server's own list must always fit.
+pub const MAX_WELCOME_CAPABILITIES: usize = 64;
+const _: () = assert!(stream::CAPABILITIES.len() <= MAX_WELCOME_CAPABILITIES);
+
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct State {
     pub epoch: String,
@@ -40,7 +45,7 @@ impl State {
                     || epoch.is_empty()
                     || epoch.len() > 128
                     || epoch.chars().any(char::is_control)
-                    || capabilities.len() > 32
+                    || capabilities.len() > MAX_WELCOME_CAPABILITIES
                     || capabilities
                         .iter()
                         .any(|c| c.len() > 64 || c.chars().any(char::is_control))

@@ -344,7 +344,289 @@ fn malformed_records_are_rejected_without_panicking() {
         let _ = decode(&random, DEFAULT_MAX_CELLS);
     }
     assert!(decode(b"{\"Stream\":{}}", DEFAULT_MAX_CELLS).is_err());
-    assert!(decode(&[RECORD_MARKER, 2, 0], DEFAULT_MAX_CELLS).is_err());
+    assert!(decode(&[RECORD_MARKER, 3, 0], DEFAULT_MAX_CELLS).is_err());
+    // Version 2 is version 1 plus edits: an empty record is valid.
+    assert_eq!(
+        decode(&[RECORD_MARKER, EDITS_FORMAT_VERSION, 0], DEFAULT_MAX_CELLS).unwrap(),
+        vec![]
+    );
+}
+
+/// `base` changed the ways programs change screens: lines scrolled up,
+/// cells overwritten in place (wide glyphs, combining marks, styles and
+/// links included), rows replaced, and sometimes a screen of its own.
+fn edited(rng: &mut Rng, base: &Screen) -> Screen {
+    let (cols, rows) = (usize::from(base.cols), usize::from(base.rows));
+    let other = screen(rng, base.cols, base.rows);
+    if rng.chance(5) {
+        return other;
+    }
+    let mut next = base.clone();
+    if rng.chance(40) && rows > 1 {
+        let k = 1 + rng.below(rows as u64 - 1) as usize;
+        next.cells.drain(..k * cols);
+        next.cells
+            .extend_from_slice(&other.cells[(rows - k) * cols..rows * cols]);
+    }
+    // Overwrite cells and short stretches at the same columns, which keeps
+    // every row valid (a wide glyph never lands in the last column).
+    for _ in 0..rng.below(3 * rows as u64 + 1) {
+        let at = rng.below((cols * rows) as u64) as usize;
+        let length = 1 + rng.below(6) as usize;
+        let end = (at + length).min((at / cols + 1) * cols);
+        next.cells[at..end].clone_from_slice(&other.cells[at..end]);
+    }
+    for y in 0..rows {
+        if rng.chance(5) {
+            next.cells[y * cols..(y + 1) * cols]
+                .clone_from_slice(&other.cells[y * cols..(y + 1) * cols]);
+        }
+    }
+    if rng.chance(50) {
+        next.cursor = other.cursor;
+        next.modes = other.modes;
+    }
+    next
+}
+
+#[test]
+fn random_edits_round_trip_and_converge() {
+    let mut rng = Rng(0x5eed_1234_abcd_0004);
+    let mut edits = 0;
+    for round in 0..600 {
+        let (cols, rows) = geometry(&mut rng);
+        let base = PaneSnapshot {
+            pane: 3,
+            revision: 1 + rng.below(1000),
+            screen: screen(&mut rng, cols, rows),
+        };
+        let next = edited(&mut rng, &base.screen);
+        let mut builder = RecordBuilder::with_edits();
+        let revision = builder.update(base.pane, &base, &next);
+        let bytes = builder.finish();
+        assert_eq!(bytes[1], EDITS_FORMAT_VERSION);
+        match only(&bytes) {
+            ScreenMessage::Edit(edit) => {
+                edits += 1;
+                assert_eq!(revision, base.revision + 1, "round {round}");
+                let applied = edit.apply(&base).unwrap();
+                assert_eq!(applied.screen, next, "round {round}");
+                assert_eq!(applied.revision, revision);
+                // The equivalent cell patch converges too.
+                let cells = edit.to_pane_patch(&base).unwrap();
+                let mut by_cells = base.screen.clone();
+                for (index, cell) in cells.changes {
+                    assert_ne!(base.screen.cells[index], cell);
+                    by_cells.cells[index] = cell;
+                }
+                assert_eq!(by_cells.cells, next.cells, "round {round}");
+                // Edits apply only to their exact baseline.
+                let mut other = base.clone();
+                other.revision += 1;
+                assert!(edit.apply(&other).is_err());
+            }
+            ScreenMessage::Snapshot(snapshot) => {
+                assert_eq!(revision, 1, "round {round}");
+                assert_eq!(snapshot.screen, next, "round {round}");
+                assert_eq!(snapshot.revision, 1);
+            }
+            ScreenMessage::Patch(_) => panic!("round {round}: a row patch"),
+        }
+    }
+    assert!(edits > 300, "only {edits} edits");
+    // A version-1 builder never writes an edit; a geometry change is a
+    // snapshot in either version.
+    let base = PaneSnapshot {
+        pane: 1,
+        revision: 5,
+        screen: screen(&mut rng, 30, 10),
+    };
+    let next = edited(&mut rng, &base.screen);
+    let mut builder = RecordBuilder::new();
+    assert_eq!(builder.update(1, &base, &next), 1);
+    assert!(matches!(
+        only(&builder.finish()),
+        ScreenMessage::Snapshot(_)
+    ));
+    let mut builder = RecordBuilder::with_edits();
+    assert_eq!(builder.update(1, &base, &screen(&mut rng, 31, 10)), 1);
+    assert!(matches!(
+        only(&builder.finish()),
+        ScreenMessage::Snapshot(_)
+    ));
+}
+
+/// Scrolled output and a program repainting numbers in place: an edit
+/// sends a fraction of the rows a format-1 patch re-sends whole.
+#[test]
+fn edits_send_scrolled_lines_and_changed_cells_only() {
+    let base = PaneSnapshot {
+        pane: 1,
+        revision: 1,
+        screen: realistic(120, 40, 40),
+    };
+    let cols = 120;
+    // Two new lines at the bottom.
+    let mut scrolled = base.screen.clone();
+    scrolled.cells.drain(..2 * cols);
+    for n in 0..2 {
+        let mut row = Vec::new();
+        line(
+            &mut row,
+            &format!("agent  step {n}: reading src/native/module_{n}.rs"),
+            Color::Indexed(6),
+            false,
+        );
+        row.resize(cols, Cell::default());
+        scrolled.cells.extend(row);
+    }
+    // A monitor: a few digits change on every row.
+    let mut repainted = base.screen.clone();
+    for y in 0..40 {
+        for x in [10, 11, 30, 31, 32, 60] {
+            repainted.cells[y * cols + x] = Cell {
+                text: ((x + y) % 10).to_string(),
+                ..Cell::default()
+            };
+        }
+    }
+    for (name, next, factor) in [("scroll", scrolled, 8), ("repaint", repainted, 2)] {
+        let row_patch = encode_patch(&diff(&base, &next), &next).len();
+        let mut builder = RecordBuilder::with_edits();
+        assert_eq!(builder.update(1, &base, &next), 2);
+        let bytes = builder.finish();
+        let ScreenMessage::Edit(edit) = only(&bytes) else {
+            panic!("{name}: not an edit");
+        };
+        assert_eq!(edit.apply(&base).unwrap().screen, next);
+        println!(
+            "{name} 120x40: row patch {row_patch} bytes, edit {} bytes",
+            bytes.len()
+        );
+        assert!(bytes.len() * factor < row_patch, "{name}");
+    }
+}
+
+/// An edit record by hand: one style (default colours), `edits` row edits.
+fn edit_bytes(cols: u64, rows: u64, edits: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![RECORD_MARKER, EDITS_FORMAT_VERSION, 1, KIND_EDIT, 1, 2, 1];
+    varint(&mut out, cols);
+    varint(&mut out, rows);
+    out.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0]);
+    varint(&mut out, edits);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn malformed_edits_are_rejected_without_panicking() {
+    // A valid edit: row 1 copies row 0, row 2 gets "ab" at column 3.
+    let text = |s: &str| {
+        let mut run = Vec::new();
+        varint(&mut run, (s.len() as u64) << 2);
+        run.push(0);
+        run.extend_from_slice(s.as_bytes());
+        run
+    };
+    let mut body = vec![1, EDIT_COPY, 0, 2, EDIT_CELLS, 1, 3, 1];
+    body.extend(text("ab"));
+    let valid = edit_bytes(8, 3, 2, &body);
+    let ScreenMessage::Edit(edit) = only(&valid) else {
+        panic!("not an edit");
+    };
+    assert_eq!(edit.edits.len(), 2);
+    assert!(matches!(edit.edits[0], (1, RowEdit::Copy(0))));
+    // Every truncation fails cleanly.
+    for length in 0..valid.len() {
+        assert!(decode(&valid[..length], DEFAULT_MAX_CELLS).is_err());
+    }
+    // An edit in a version-1 record.
+    let mut old = valid.clone();
+    old[1] = FORMAT_VERSION;
+    assert!(decode(&old, DEFAULT_MAX_CELLS).is_err());
+    let refused = |body: &[u8], edits: u64, why: &str| {
+        assert!(
+            decode(&edit_bytes(8, 3, edits, body), DEFAULT_MAX_CELLS).is_err(),
+            "{why}"
+        );
+    };
+    refused(&[1, EDIT_COPY, 3], 1, "a copy of a row outside the screen");
+    refused(&[1, 9, 0], 1, "an unknown row edit");
+    refused(&[1, EDIT_CELLS, 0], 1, "no span");
+    refused(&[1, EDIT_COPY, 0, 1, EDIT_COPY, 0], 2, "a row edited twice");
+    refused(&[2, EDIT_COPY, 0, 1, EDIT_COPY, 0], 2, "rows out of order");
+    refused(&[3, EDIT_COPY, 0], 1, "a row outside the screen");
+    refused(&[1, EDIT_COPY, 0], 4, "more edits than rows");
+    let mut overlapping = vec![1, EDIT_CELLS, 2, 2, 1];
+    overlapping.extend(text("abc"));
+    overlapping.extend([3, 1]);
+    overlapping.extend(text("d"));
+    refused(&overlapping, 1, "overlapping spans");
+    let mut long = vec![1, EDIT_CELLS, 1, 6, 1];
+    long.extend(text("abc"));
+    refused(&long, 1, "a span past the end of the row");
+    let mut wide = vec![1, EDIT_CELLS, 1, 7, 1];
+    wide.extend(text("漢"));
+    refused(&wide, 1, "a wide cell in the last column");
+    // A raw run (header 1 << 2 | 2) of one cell: width 1, text ESC.
+    refused(
+        &[1, EDIT_CELLS, 1, 0, 1, 6, 0, 1, 1, 0x1b],
+        1,
+        "a control character",
+    );
+    // An edit whose baseline has another geometry or revision.
+    let base = PaneSnapshot {
+        pane: 1,
+        revision: 1,
+        screen: Screen {
+            cols: 8,
+            rows: 3,
+            cells: vec![Cell::default(); 24],
+            cursor: None,
+            modes: InputModes::default(),
+        },
+    };
+    let applied = edit.apply(&base).unwrap();
+    assert_eq!(applied.screen.cells[2 * 8 + 3].text, "a");
+    let mut other = base.clone();
+    other.screen.cols = 6;
+    other.screen.cells.truncate(18);
+    assert!(edit.apply(&other).is_err());
+    // A copy reads the baseline: row 1 copies row 0 as it was.
+    let mut changed = base.clone();
+    changed.screen.cells[0].text = "z".into();
+    assert_eq!(edit.apply(&changed).unwrap().screen.cells[8].text, "z");
+    // Random corruption never panics, and what decodes is valid.
+    let mut rng = Rng(0x5eed_1234_abcd_0005);
+    let big = PaneSnapshot {
+        pane: 2,
+        revision: 9,
+        screen: screen(&mut rng, 60, 20),
+    };
+    let mut builder = RecordBuilder::with_edits();
+    builder.update(2, &big, &edited(&mut rng, &big.screen));
+    let bytes = builder.finish();
+    for _ in 0..5000 {
+        let mut corrupt = bytes.clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(corrupt.len() as u64) as usize;
+            corrupt[at] = rng.below(256) as u8;
+        }
+        if let Ok(messages) = decode(&corrupt, DEFAULT_MAX_CELLS) {
+            for message in messages {
+                if let ScreenMessage::Edit(edit) = message {
+                    if let Ok(next) = edit.apply(&big) {
+                        assert!(next.screen.cells.iter().all(crate::cell_valid));
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..2000 {
+        let mut random = edit_bytes(8, 3, 1 + rng.below(3), &[]);
+        random.extend((0..rng.below(60)).map(|_| rng.below(256) as u8));
+        let _ = decode(&random, DEFAULT_MAX_CELLS);
+    }
 }
 
 /// Bytes of a snapshot header for hand-built records.

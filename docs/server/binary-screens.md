@@ -19,13 +19,13 @@ In JSON every cell is an object of about 100 bytes, so a 300 × 80 snapshot is a
 
 The opt-in is a separate request rather than a field of `hello` because `hello` is decoded with unknown fields denied: an older server would reject a `hello` carrying a new field and close the connection. Gating a request on a Welcome capability is how every other optional feature of the session API is negotiated.
 
-Revision rules do not change: a snapshot starts revision 1, a patch applies only to the exact baseline revision of the same pane in the same epoch, and geometry changes, `resync` and backpressure produce snapshots. Switching formats keeps baselines: a binary patch may apply to a screen that arrived as JSON, and the other way round.
+Revision rules do not change: a snapshot starts revision 1, a patch applies only to the exact baseline revision of the same pane in the same epoch, and geometry changes and `resync` produce snapshots. Switching formats keeps baselines: a binary patch may apply to a screen that arrived as JSON, and the other way round. Since #157 a backpressured connection no longer gets snapshots: its replaceable update is built against the screens it was last sent (see [Framing](#framing)).
 
 ## Framing
 
 The framing is unchanged: a four-byte big-endian payload length, then the payload, at most 16 MiB. A binary record's payload starts with the byte `0x00` (`screens::RECORD_MARKER`). JSON payloads start with `{` or `"` and never with a NUL byte, so a reader tells the two apart from the first payload byte (`screens::is_binary_record`). The server sends binary records only to a connection that opted in, only directly after an `update`, and never accepts one from a client.
 
-The `update` and its binary record are written as one packet. The server keeps one in-flight packet and one replaceable update per connection; a later update replaces the pending packet as a whole, so the backpressure replacement never separates an update from its screens and never sends one without the other.
+The `update` and its binary record are written as one packet. The server keeps one in-flight packet and one replaceable update per connection; a later update replaces the pending packet as a whole, so the backpressure replacement never separates an update from its screens and never sends one without the other. Every update is built against what the connection holds once it has read the packets already written (an update's screens become the connection's baselines when the server takes it for writing), so a replacement carries patches or edits against the same baselines as the update it replaces, and nothing is lost by dropping the older one.
 
 ## Bridges
 
@@ -67,6 +67,30 @@ Runs, `run_kind`:
 
 Every decoded cell must satisfy `kelpclient_protocol::cell_valid`, and no cell of width 2 may be in the last column. Encoders choose runs freely; the server's encoder uses a repeat run for eight or more identical simple narrow cells (for example a coloured bar), a text run for other cells whose text is one character of exactly the cell's width followed by zero-width characters (and, for a wide cell, a following spacer of the same style), and raw runs otherwise. Decoding reproduces the original `Screen` exactly, cell for cell.
 
+## Edits, format version 2 (`screen-edits`)
+
+A patch of version 1 resends every changed row whole, so a line of output that scrolls the screen resends every row, and a program that repaints a few digits per row resends those rows. Version 2 adds an *edit* message that names, per changed row, whether it is a row of the baseline moved elsewhere, a few changed cell spans or a whole new row (#157).
+
+1. The server lists `screen-edits` in Welcome `capabilities`.
+2. A client that supports version 2 sends `{"Stream":{"type":"screen_edits","enabled":true}}` (`enabled: false` returns to version 1). Only a connection with `binary_screens` receives records at all. Never send the request to a server without the capability.
+3. From then on the server may send records of version 2. A version 2 record is a version 1 record whose second byte is 2 and whose messages may also be edits; snapshots and patches keep their encoding. Records the server built before the opt-in reached it stay version 1.
+
+```text
+record   = 0x00  version:u8 (= 2)  count:varint (≤ 256)  message{count}
+kind     = 1 (snapshot) | 2 (patch) | 3 (edit; base present, revision = base + 1)
+body     = changed:varint  (row_index:varint  edit){changed}       (edit)
+edit     = 0x00  row                                              (the whole row)
+         | 0x01  source:varint                                    (baseline row `source`, unchanged)
+         | 0x02  spans:varint (≥ 1)  (column:varint  runs){spans}  (cells from `column` on)
+runs     = count:varint  run{count}
+```
+
+An edit's header (pane, revision, base, geometry, cursor, modes and style table) is a patch's. Its rows are in strictly increasing order, each named once; rows it does not name keep the baseline's cells. A copy reads the baseline's row, never a row the same edit changes, so a scroll is a list of copies plus the new rows. Spans are in increasing column order without overlap, each at least one cell; a span's runs decode to exactly its cells, with no blank padding, and must fit in the row. Every cell of the resulting row must satisfy `cell_valid`, with no wide cell in the last column. An edit applies only to its exact baseline: same pane, revision `base` and geometry.
+
+The server builds each changed row as a copy when an identical baseline row exists (it tries the row after the previous copy's source first, then any row with the same hash), otherwise as the smaller of its cell spans (changed cells joined across at most four unchanged ones) and the whole row. It sends a snapshot instead when the geometry changed, when the baseline's revision cannot advance, or when the edit is larger than 256 bytes and larger than a snapshot of the same screen. Measured with `edits_send_scrolled_lines_and_changed_cells_only` on a 120 × 40 screen of shell output: two new lines at the bottom take 236 bytes as an edit and 3,365 bytes as a version 1 patch, and six digits repainted on every row 859 bytes instead of 3,784.
+
+`screens::decode` accepts versions 1 and 2 and refuses an edit in a version 1 record. It charges each edited row `cols` cells against `max_cells`, as a patch's, and rejects an unknown edit kind, a copy of a row outside the screen, an empty span list or span, spans out of order or overlapping, a span past the end of the row, rows out of order or named twice, and every case it rejects in version 1. A decoded edit is an `EditPatch`: `EditPatch::apply` produces the next `PaneSnapshot` from the exact baseline and `EditPatch::to_pane_patch` the equivalent cell `PanePatch` (every cell whose value changed). `RecordBuilder::with_edits` builds version 2 records, and `RecordBuilder::update(pane, base, screen)` appends the edit or snapshot that turns `base` into `screen` and returns the revision the screen then has.
+
 ## Decoding untrusted records
 
 `screens::decode(bytes, max_cells)` returns the record's messages or an error and never panics. Pass the Welcome `limits.subscribed_cells` (or `screens::DEFAULT_MAX_CELLS`, 100,000) as `max_cells`. It rejects:
@@ -83,6 +107,6 @@ Decoded snapshots are complete `PaneSnapshot` values. A decoded patch is a `RowP
 
 ## Clients
 
-- **Rust clients** (the KelpMux TUI) read records with `kelpserver::native::protocol::read_server_record`, which returns either a JSON `ServerMessage` or the raw bytes of a binary record, then decode with `kelpclient_protocol::screens::decode`.
+- **Rust clients** (the KelpMux TUI) read records with `kelpserver::native::protocol::read_server_record`, which returns either a JSON `ServerMessage` or the raw bytes of a binary record, then decode with `kelpclient_protocol::screens::decode`. The TUI does not opt in to `screen-edits` and treats an edit as a protocol error.
 - **Bridges** forward binary records without parsing them (see [Bridges](#bridges)).
-- **Browsers:** the `@kelpcore/web` `Session` (`web/src/connection.ts`) sends the opt-in when Welcome lists `binary-screens`, and the WASM core decodes the records in `kelpclient::Client::receive` with the same crate. The core returns each update with its screens as JSON `snapshots` and `patches` (a binary patch as a cell patch of its whole rows), so the shared worker, the windows and the renderer are unchanged. Laying the screens out as typed arrays transferred to windows (ADR 0003 section 2) is not implemented: on 2026-11-22, switching a browser from a grid tile to a 298-column terminal through a real server and bridge took 186 ms instead of 323 ms (Chromium; WebKit 141 ms instead of 254 ms) with 20 KiB instead of 1.5 MiB on the wire, and the page spent about 25 ms receiving it either way. The remaining per-window cost is the JSON and structured-clone hand-off of per-cell objects between the WASM core, the shared worker and each window, which typed arrays would address.
+- **Browsers:** the `@kelpcore/web` `Session` (`web/src/connection.ts`) sends the opt-in when Welcome lists `binary-screens` (and its WASM core the `screen_edits` opt-in when Welcome lists `screen-edits`), and the WASM core decodes the records in `kelpclient::Client::receive` with the same crate. The core returns each update with its screens as JSON `snapshots` and `patches` (a binary patch as a cell patch of its whole rows, an edit as a cell patch of the cells it changed), so the shared worker, the windows and the renderer are unchanged. Laying the screens out as typed arrays transferred to windows (ADR 0003 section 2) is not implemented: on 2026-11-22, switching a browser from a grid tile to a 298-column terminal through a real server and bridge took 186 ms instead of 323 ms (Chromium; WebKit 141 ms instead of 254 ms) with 20 KiB instead of 1.5 MiB on the wire, and the page spent about 25 ms receiving it either way. The remaining per-window cost is the JSON and structured-clone hand-off of per-cell objects between the WASM core, the shared worker and each window, which typed arrays would address.

@@ -53,6 +53,8 @@ fn update() -> Update {
         sessions: vec![],
         host: None,
         binary_screens: false,
+        delta: None,
+        sequence: None,
     }
 }
 fn state() -> State {
