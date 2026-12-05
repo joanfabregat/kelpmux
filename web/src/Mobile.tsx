@@ -174,20 +174,23 @@ export function useHardwareKeys(
 
 /** The fixed key bar of touch devices, above the on-screen keyboard: keys a
  * phone keyboard lacks, a sticky Ctrl, the KelpMux prefix, paste, answers
- * for agent questions, and the keyboard toggle. Tapping a key also enters
- * input mode. */
+ * for agent questions, the microphone when dictation is set up, and the
+ * keyboard toggle. Tapping a key also enters input mode. */
 export function KeyBar({
   ctrl,
   prefix,
   input,
   onKey,
   onToggleKeyboard,
+  dictation,
 }: {
   ctrl: boolean;
   prefix: boolean;
   input: boolean;
   onKey: (key: BarKey) => void;
   onToggleKeyboard: () => void;
+  /** The dictation button (Dictation.tsx), when dictation is available. */
+  dictation?: React.ReactNode;
 }) {
   return (
     <div className="key-bar" role="toolbar" aria-label="Terminal keys">
@@ -217,6 +220,7 @@ export function KeyBar({
           </button>
         ))}
       </div>
+      {dictation}
       <button
         type="button"
         className="key-bar-key key-bar-keyboard"

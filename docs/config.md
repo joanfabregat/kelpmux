@@ -82,6 +82,17 @@ A project's `status` is `active`, `paused` or `archived` (reference below). Paus
 
 Never archive or delete a project without the user's go-ahead: show them the check first.
 
+## Dictation
+
+The web client can dictate into a terminal: you record a clip in the browser, OpenAI's speech-to-text API transcribes it, and the text is pasted into the terminal you recorded it for, without Enter ([web.md](web.md#dictation) describes the client). It is off until `[dictation]` (reference below) names a file holding an OpenAI API key, and there is no setting for it in the browser.
+
+**Your voice is sent to OpenAI.** Each clip goes from the browser to the server over the SSH connection, and the web bridge sends it to `https://api.openai.com/v1/audio/transcriptions` under the OpenAI account the key belongs to; OpenAI's terms and data policy for that account apply. Leave dictation off if your audio must not reach OpenAI.
+
+- **Setting it up**: create an API key in your OpenAI account, put it alone on the first line of a file, make the file yours and private (`chmod 600 ~/.config/kelpmux/openai-key`), and name it: `openai_key_file = "~/.config/kelpmux/openai-key"` under `[dictation]`. The file must be the file itself, not a symbolic link (a dotfile manager's link is refused: point the setting at the real file), at most 4 KiB, with the key as printable characters without spaces. `model` chooses the transcription model (`gpt-4o-transcribe` by default; `gpt-4o-mini-transcribe` is cheaper, `whisper-1` the older one) and `language` the language you speak (`en`, `fr`…), which helps accuracy; empty detects it per clip.
+- **The key** is read from the file for each transcription and sent to `api.openai.com` only, over HTTPS with certificate verification, never through a proxy and never following a redirect. It never reaches the browser or the web relay, and it is never logged, written elsewhere or included in an error. Settings, **Dictation** in the web client shows whether dictation is available and why not (no key file, a missing file, a link, a file that is not yours or is open to group or others), with the model, the language and the key file's path, never the key.
+- **The clip** is uploaded like a file dropped onto a terminal, into a new private folder of the server's upload folder (`~/.cache/kelpserver/uploads` by default), and the web bridge removes it (with its folder) as soon as it reads it to send it, so it stays on disk only between the upload and the transcription. A clip whose transcription never starts (the browser closed in between) is removed by the server's upload retention, 7 days by default. A clip is at most 5 minutes and 25 MB (OpenAI's limit); the web bridge waits 60 seconds for OpenAI's answer.
+- **Applies** immediately: the web client asks the web bridge again when this file changes and every minute, and each transcription reads the settings and the key file again. No restart is needed.
+
 ## Commands
 
 | Command | Does |
@@ -258,6 +269,43 @@ A program that prints a Google OAuth access token on its first line of output, r
 | Default | `""` |
 | Example | `token_command = "~/bin/gcs-token"` |
 | Applies | Immediately: the next archive operation reads the token again. |
+
+## `[dictation]`
+
+Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` is set. The bridge reads the API key from that file for each transcription and sends it to `api.openai.com` only: never to the browser, the web relay, another file or a log. These keys are edited here only, never from the web client.
+
+### `dictation.openai_key_file`
+
+The file holding the OpenAI API key, alone on its first line. It must be a regular file (not a symbolic link) owned by you, with no permissions for group or others (`chmod 600`); otherwise the web client shows no microphone and Settings, **Dictation** says why. Empty turns dictation off.
+
+| | |
+| --- | --- |
+| Type | file path (string) |
+| Default | `""` |
+| Example | `openai_key_file = "~/.config/kelpmux/openai-key"` |
+| Applies | Immediately: the web client asks again when the configuration changes, and every transcription reads the file again. |
+
+### `dictation.model`
+
+The OpenAI transcription model, such as `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`: 1–64 letters, digits, `-`, `_` and `.`. Empty uses the default.
+
+| | |
+| --- | --- |
+| Type | string |
+| Default | `"gpt-4o-transcribe"` |
+| Example | `model = "gpt-4o-mini-transcribe"` |
+| Applies | Immediately: the next transcription uses it. |
+
+### `dictation.language`
+
+The language spoken, as a two-letter ISO 639-1 code such as `en` or `fr`; naming it helps accuracy and speed. Empty lets the model detect the language of each clip.
+
+| | |
+| --- | --- |
+| Type | string |
+| Default | `""` |
+| Example | `language = "en"` |
+| Applies | Immediately: the next transcription uses it. |
 
 ## `[[project]]`
 

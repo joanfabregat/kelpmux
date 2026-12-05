@@ -10,6 +10,7 @@ const sections: readonly (readonly [string, string, IconName])[] = [
   ["files", "Files & folders", "folder"],
   ["github", "GitHub", "git-branch"],
   ["archive", "Archive", "archive"],
+  ["dictation", "Dictation", "mic"],
   ["keys", "Security keys", "key-round"],
   ["connection", "Connection", "plug"],
 ];

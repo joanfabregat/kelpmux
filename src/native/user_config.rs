@@ -119,6 +119,10 @@ pub const SECTIONS: &[(&str, &str)] = &[
         "archive",
         "Project archives: archiving packs a project's folder as a tar.gz, uploads it with a verified checksum, and only then removes the folder from this machine; restoring brings it back (see `kelpmux project` and ADR 0006). The machine's own Google identity is used, never a key file; the token stays in memory. These keys are edited here only, never from the web client.",
     ),
+    (
+        "dictation",
+        "Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` is set. The bridge reads the API key from that file for each transcription and sends it to `api.openai.com` only: never to the browser, the web relay, another file or a log. These keys are edited here only, never from the web client.",
+    ),
 ];
 
 /// Every key of the file. The validator, the default file, the JSON Schema
@@ -240,6 +244,33 @@ pub const KEYS: &[Key] = &[
         example: Some("\"~/bin/gcs-token\""),
         doc: "A program that prints a Google OAuth access token on its first line of output, run without arguments or a shell (a script that runs `gcloud auth print-access-token`, say). Empty uses the machine's own service account through the GCE metadata server, the usual choice on a Google Cloud VM. It must finish within 30 seconds and print at most 8 KiB; its error output is never shown. The token is kept in memory only and sent to `storage.googleapis.com` only.",
         applies: "Immediately: the next archive operation reads the token again.",
+    },
+    Key {
+        section: "dictation",
+        name: "openai_key_file",
+        kind: Kind::File,
+        default: "\"\"",
+        example: Some("\"~/.config/kelpmux/openai-key\""),
+        doc: "The file holding the OpenAI API key, alone on its first line. It must be a regular file (not a symbolic link) owned by you, with no permissions for group or others (`chmod 600`); otherwise the web client shows no microphone and Settings, **Dictation** says why. Empty turns dictation off.",
+        applies: "Immediately: the web client asks again when the configuration changes, and every transcription reads the file again.",
+    },
+    Key {
+        section: "dictation",
+        name: "model",
+        kind: Kind::Text,
+        default: "\"gpt-4o-transcribe\"",
+        example: Some("\"gpt-4o-mini-transcribe\""),
+        doc: "The OpenAI transcription model, such as `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`: 1–64 letters, digits, `-`, `_` and `.`. Empty uses the default.",
+        applies: "Immediately: the next transcription uses it.",
+    },
+    Key {
+        section: "dictation",
+        name: "language",
+        kind: Kind::Text,
+        default: "\"\"",
+        example: Some("\"en\""),
+        doc: "The language spoken, as a two-letter ISO 639-1 code such as `en` or `fr`; naming it helps accuracy and speed. Empty lets the model detect the language of each clip.",
+        applies: "Immediately: the next transcription uses it.",
     },
 ];
 
@@ -531,6 +562,46 @@ pub struct Config {
     pub github: GitHubSettings,
     /// `[archive]`.
     pub archive: ArchiveSettings,
+    /// `[dictation]`.
+    pub dictation: DictationSettings,
+}
+
+/// The transcription model used when `dictation.model` is empty.
+pub const DEFAULT_DICTATION_MODEL: &str = "gpt-4o-transcribe";
+
+/// The `[dictation]` table, checked. The key file is only named here: the
+/// web bridge checks and reads it when it needs the key (`web_dictation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictationSettings {
+    /// `None`: dictation is off.
+    pub key_file: Option<PathBuf>,
+    pub model: String,
+    /// `None`: the model detects the language.
+    pub language: Option<String>,
+}
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            key_file: None,
+            model: DEFAULT_DICTATION_MODEL.into(),
+            language: None,
+        }
+    }
+}
+
+/// A transcription model name: 1–64 ASCII letters, digits, `-`, `_` or
+/// `.`, so it can be sent as a form field as it is.
+pub fn dictation_model_valid(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 64
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// An ISO 639-1 language code: two lowercase ASCII letters.
+pub fn dictation_language_valid(language: &str) -> bool {
+    language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 /// Parses `"FIRST-LAST"`: ports from 1024 to 65535, FIRST ≤ LAST.
@@ -1014,6 +1085,7 @@ pub fn validate(text: &str, env: &Env) -> std::result::Result<Config, Vec<Diagno
     let projects = check_projects(&raw_projects, home, &root, &extra, &scratch, &mut error);
     let github = check_github(&strings, home, &mut error);
     let archive = check_archive(&strings, home, &mut error);
+    let dictation = check_dictation(&strings, home, &mut error);
     let Some(environment_ports) = environment_ports.filter(|_| errors.is_empty()) else {
         return Err(errors);
     };
@@ -1026,7 +1098,59 @@ pub fn validate(text: &str, env: &Env) -> std::result::Result<Config, Vec<Diagno
         environment_ports,
         github,
         archive,
+        dictation,
     })
+}
+
+/// Checks the `[dictation]` values collected by [`check_table`]. Whether
+/// the key file exists and is private is checked when it is used, not
+/// here: it may be created after the configuration names it.
+fn check_dictation(
+    strings: &Strings,
+    home: &Path,
+    error: &mut impl FnMut(Option<Range<usize>>, &str, String),
+) -> DictationSettings {
+    let text = |name: &str| {
+        strings
+            .iter()
+            .find(|(key, _)| key.section == "dictation" && key.name == name)
+            .and_then(|(_, values)| values.first().cloned())
+            .filter(|(v, _)| !v.is_empty())
+    };
+    let mut settings = DictationSettings::default();
+    if let Some((written, span)) = text("openai_key_file") {
+        match expand(&written, home) {
+            Ok(path) => settings.key_file = Some(path),
+            Err(message) => error(
+                span,
+                "dictation.openai_key_file",
+                format!("`dictation.openai_key_file` {message}"),
+            ),
+        }
+    }
+    if let Some((model, span)) = text("model") {
+        if dictation_model_valid(&model) {
+            settings.model = model;
+        } else {
+            error(
+                span,
+                "dictation.model",
+                "`dictation.model` must be 1–64 letters, digits, `-`, `_` and `.`, such as \"gpt-4o-transcribe\"".into(),
+            );
+        }
+    }
+    if let Some((language, span)) = text("language") {
+        if dictation_language_valid(&language) {
+            settings.language = Some(language);
+        } else {
+            error(
+                span,
+                "dictation.language",
+                "`dictation.language` must be a two-letter ISO 639-1 code in lowercase, such as \"en\", or empty".into(),
+            );
+        }
+    }
+    settings
 }
 
 /// Checks the `[github]` values collected by [`check_table`].
@@ -2959,6 +3083,69 @@ mod tests {
         );
         // The web client cannot change them.
         assert!(changes(&json!({"github.token_command": "/bin/sh"})).is_err());
+    }
+
+    #[test]
+    fn dictation_settings_are_read_and_checked() {
+        let home = Path::new("/home/u");
+        // Absent: off, with the default model.
+        let config = validate("", &env(home)).unwrap();
+        assert_eq!(config.dictation, DictationSettings::default());
+        assert_eq!(config.dictation.key_file, None);
+        assert_eq!(config.dictation.model, "gpt-4o-transcribe");
+        // Empty strings leave every key unset.
+        let config = validate(
+            "[dictation]\nopenai_key_file = \"\"\nmodel = \"\"\nlanguage = \"\"\n",
+            &env(home),
+        )
+        .unwrap();
+        assert_eq!(config.dictation, DictationSettings::default());
+        let config = validate(
+            "[dictation]\nopenai_key_file = \"~/.config/kelpmux/openai-key\"\nmodel = \"gpt-4o-mini-transcribe\"\nlanguage = \"fr\"\n",
+            &env(home),
+        )
+        .unwrap();
+        assert_eq!(
+            config.dictation,
+            DictationSettings {
+                key_file: Some("/home/u/.config/kelpmux/openai-key".into()),
+                model: "gpt-4o-mini-transcribe".into(),
+                language: Some("fr".into()),
+            }
+        );
+        // The key file need not exist yet: the bridge checks it when used.
+        let config = validate(
+            "dictation.openai_key_file = \"/nonexistent/key\"\n",
+            &env(home),
+        );
+        assert!(config.is_ok());
+        let problems = messages(
+            "[dictation]\nopenai_key_file = \"keys/openai\"\nmodel = \"gpt 4o\\r\\nX: y\"\nlanguage = \"en-US\"\nkey = \"sk-x\"\n",
+        );
+        for expected in [
+            "2:19: `dictation.openai_key_file` must be an absolute path",
+            "3:9: `dictation.model` must be 1–64 letters",
+            "4:12: `dictation.language` must be a two-letter ISO 639-1 code",
+            "5:1: unknown key `dictation.key`",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(expected)),
+                "{expected} in {problems:?}"
+            );
+        }
+        // The web client cannot change them; the key never goes through it.
+        for key in [
+            "dictation.openai_key_file",
+            "dictation.model",
+            "dictation.language",
+        ] {
+            assert!(changes(&json!({ key: "x" })).is_err(), "{key}");
+        }
+        // The default file documents the section with every key commented out.
+        let text = template();
+        assert!(text.contains("[dictation]"), "{text}");
+        assert!(text.contains("# openai_key_file = \"\""), "{text}");
+        assert!(validate(&text, &env(home)).is_ok());
     }
 
     #[test]

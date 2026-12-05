@@ -171,6 +171,7 @@ import {
 } from "./Upload";
 import {
   pastedPaths,
+  upload,
   readUploadLimits,
   type UploadLimits,
   type UploadTransport,
@@ -204,6 +205,8 @@ import "./styles/files.css";
 import "./styles/titlebar.css";
 import { TitleBar } from "./TitleBar";
 import { titleLocation } from "./title-location";
+import "./styles/dictation.css";
+import { DictationButton, useDictation } from "./Dictation";
 
 /** A position in a file an editor jumps to. */
 type FileJump = { line: number; col?: number; seq: number } | undefined;
@@ -1572,7 +1575,12 @@ function App() {
       e.stopImmediatePropagation();
       const action = prefixAction(e);
       if (!action) return;
-      if (popupPane && action !== "send-prefix" && action !== "disconnect")
+      if (
+        popupPane &&
+        action !== "send-prefix" &&
+        action !== "disconnect" &&
+        action !== "dictate"
+      )
         return;
       runPrefix(action);
     };
@@ -1676,6 +1684,23 @@ function App() {
       case "close":
         if (targetPane) close(targetPane);
         return;
+      case "dictate": {
+        // Starts dictating into the focused terminal; a recording stops
+        // (and is transcribed) whichever terminal it is for.
+        const dictating = dictationNow.current;
+        if (dictating.state.phase !== "idle")
+          return dictating.toggle(dictating.state.pane);
+        if (!dictating.status)
+          return void toast(
+            "Dictation is not available: this server's kelpmux web-bridge does not offer it.",
+            { key: "dictation", tone: "error" },
+          );
+        if (!targetPane || targetPane.dead)
+          return void toast("Open a terminal to dictate into it", {
+            key: "dictation",
+          });
+        return dictating.toggle(targetPane.id);
+      }
       case "disconnect":
         return store.session?.close();
     }
@@ -2656,6 +2681,53 @@ function App() {
       </div>
     </div>
   );
+  /** Why files cannot be uploaded on this connection, if they cannot. */
+  const uploadUnavailable = !serverUploads
+    ? "This workspace's terminal server cannot receive files (it lacks the uploads capability). Restart the workspace with a current KelpServer to upload files to terminals."
+    : !operations.has("uploads")
+      ? "The server's kelpmux web-bridge is older than this web client and cannot relay uploads. Install matching versions."
+      : !uploadLimits
+        ? "The terminal server did not announce its upload limits."
+        : null;
+  /** The bridge's dictation operations (API minor 14), when offered. */
+  const dictationRpc =
+    online && operations.has("dictation")
+      ? (method: string, params?: any) =>
+          store.session
+            ? store.session.rpc(method, params)
+            : Promise.reject(Error("Not connected"))
+      : null;
+  /** Dictation (Dictation.tsx): a clip recorded here goes up with the
+   * stream's upload requests, the bridge has OpenAI transcribe it, and the
+   * text is pasted into the terminal it was recorded for, without Enter. */
+  const dictation = useDictation({
+    rpc: dictationRpc,
+    revision: userConfig?.revision || "",
+    uploadUnavailable,
+    upload: async (file, signal) => {
+      if (!uploadLimits)
+        throw Error("The terminal server did not announce its upload limits.");
+      const [path] = await upload(uploadTransport, [file], {
+        limits: uploadLimits,
+        signal,
+      });
+      return path;
+    },
+    paste: (paneId, text) => {
+      const pane = panesNow.current.find((p) => p.id === paneId);
+      if (!pane || pane.dead || store.closing?.has(paneId))
+        return "The terminal closed before its transcript arrived.";
+      if (!typeIntoPane(store, paneId, text))
+        return "The connection closed before the transcript could be pasted.";
+      toast(`Dictated into terminal ${pane.number}`, { key: "dictation" });
+      return null;
+    },
+    onError: (message) => toast(message, { tone: "error", key: "dictation" }),
+    onNotice: (message) => toast(message, { key: "dictation" }),
+  });
+  const dictationNow = useRef(dictation);
+  dictationNow.current = dictation;
+
   if (!online && popupPane && !popupFallback && !error && !sign && !keyModal)
     return (
       <>
@@ -2781,14 +2853,6 @@ function App() {
     window.addEventListener("pointerup", up);
   }
   const paneLabel = (p: NumberedPane) => p.title || "shell";
-  /** Why files cannot be uploaded on this connection, if they cannot. */
-  const uploadUnavailable = !serverUploads
-    ? "This workspace's terminal server cannot receive files (it lacks the uploads capability). Restart the workspace with a current KelpServer to upload files to terminals."
-    : !operations.has("uploads")
-      ? "The server's kelpmux web-bridge is older than this web client and cannot relay uploads. Install matching versions."
-      : !uploadLimits
-        ? "The terminal server did not announce its upload limits."
-        : null;
   /** Opens the upload dialog for files dropped, pasted or picked onto a
    * terminal. */
   function openUpload(
@@ -3189,6 +3253,13 @@ function App() {
   const paneActions = (p: NumberedPane, extra?: React.ReactNode) => (
     <div className="pane-actions">
       {extra}
+      {!p.dead && (
+        <DictationButton
+          control={dictation}
+          pane={p.id}
+          label={paneLabel(p)}
+        />
+      )}
       {filesClient && !bare && (
         <button
           type="button"
@@ -3763,6 +3834,16 @@ function App() {
             input={inputMode === "input"}
             onKey={barKey}
             onToggleKeyboard={toggleKeyboard}
+            dictation={
+              !focused.dead && (
+                <DictationButton
+                  control={dictation}
+                  pane={focused.id}
+                  label={paneLabel(focused)}
+                  className="key-bar-key key-bar-dictation"
+                />
+              )
+            }
           />
         )}
         {keyManagement}
@@ -3861,6 +3942,7 @@ function App() {
                   saveUserConfig={saveUserConfig}
                   github={github}
                   archive={archiveRpc}
+                  dictation={dictation}
                   touch={touch}
                 />
               )}

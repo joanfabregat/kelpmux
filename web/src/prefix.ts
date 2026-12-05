@@ -31,6 +31,7 @@ export type PrefixAction =
   | "help"
   | "disconnect"
   | "send-prefix"
+  | "dictate"
   | { select: number };
 
 /** The action of the key pressed after the prefix, or null for none. */
@@ -75,6 +76,8 @@ export function prefixAction(event: {
     ",": "settings",
     "?": "help",
     d: "disconnect",
+    // Browser only: the TUI has no dictation, and leaves m unbound.
+    m: "dictate",
   };
   return Object.hasOwn(map, key) ? map[key] : null;
 }

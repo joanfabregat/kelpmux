@@ -14,6 +14,7 @@ import { UploadSettings } from "./Upload";
 import { ConfigProblems, FilesAndFolders } from "./UserConfig";
 import { GitHubSettings, type Rpc } from "./GitHub";
 import { ArchiveSettings } from "./Archive";
+import { DictationSettings, type DictationControl } from "./Dictation";
 import {
   type ConfigChanges,
   type SaveResult,
@@ -56,6 +57,8 @@ export type ConfigPanelProps = {
   github: Rpc | null;
   /** The bridge's archive operations, when it offers them (API minor 11). */
   archive?: Rpc | null;
+  /** Dictation (Dictation.tsx): its status, read-only. */
+  dictation?: DictationControl;
   /** A touch device: the hardware keyboard setting applies. */
   touch: boolean;
 };
@@ -83,6 +86,7 @@ export function ConfigPanel({
   saveUserConfig,
   github,
   archive = null,
+  dictation,
   touch,
 }: ConfigPanelProps) {
   const idle = idleMinutes(connection);
@@ -302,6 +306,11 @@ export function ConfigPanel({
       </section>
       <section hidden={settingsSection !== "archive"}>
         {settingsSection === "archive" && <ArchiveSettings rpc={archive} />}
+      </section>
+      <section hidden={settingsSection !== "dictation"}>
+        {settingsSection === "dictation" && dictation && (
+          <DictationSettings control={dictation} />
+        )}
       </section>
       <section hidden={settingsSection !== "keys"}>{keyContent}</section>
       <section hidden={settingsSection !== "connection"}>

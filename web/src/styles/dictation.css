@@ -1,0 +1,49 @@
+/* Dictation (Dictation.tsx): the microphone in a terminal's header and on
+ * the touch key bar, recording (a red dot and the elapsed time) and
+ * transcribing (a spinner). */
+button.dictation-btn[data-dictation="recording"] {
+  gap: 4px;
+  width: auto;
+  padding: 0 6px;
+  color: var(--st-failed);
+  font: 500 var(--fs-xs) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+button.dictation-btn[data-dictation="starting"] {
+  color: var(--text-3);
+}
+button.dictation-btn[data-dictation="transcribing"] {
+  color: var(--accent-text);
+}
+button.dictation-btn[data-dictation="transcribing"]:disabled {
+  opacity: 1;
+}
+.dictation-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--st-failed);
+  animation: dictation-pulse 1.2s ease-in-out infinite;
+}
+@keyframes dictation-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictation-dot {
+    animation: none;
+  }
+}
+/* On the key bar, between the keys and the keyboard toggle. */
+button.key-bar-dictation {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+button.key-bar-dictation[aria-pressed="true"] {
+  border-color: var(--st-failed);
+  background: var(--surface-3);
+  color: var(--st-failed);
+}

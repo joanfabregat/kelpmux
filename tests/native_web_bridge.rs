@@ -1041,7 +1041,7 @@ fn git_history_reads_a_checkouts_history_and_diffs() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 12);
+    assert_eq!(state["result"]["api_minor"], 13);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -1336,7 +1336,7 @@ fn history_lists_conversations_and_new_resumes_them() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 12);
+    assert_eq!(state["result"]["api_minor"], 13);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -1531,7 +1531,7 @@ fn repos_and_commands_report_read_only_facts_for_the_terminals_table() {
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
     assert_eq!(state["result"]["api_version"], 3);
-    assert_eq!(state["result"]["api_minor"], 12);
+    assert_eq!(state["result"]["api_minor"], 13);
     let operations = state["result"]["operations"].as_array().unwrap();
     assert!(operations.iter().any(|op| op == "repos"));
     assert!(operations.iter().any(|op| op == "commands"));
@@ -1771,6 +1771,190 @@ fn uploads_are_relayed_end_to_end_with_flow_control() {
     });
 }
 
+/// Uploads a dictation clip with the stream's upload requests, as the
+/// browser does, and returns its path on the server.
+fn upload_clip(bridge: &mut Bridge, request: &str, name: &str, data: &[u8]) -> PathBuf {
+    use base64::Engine as _;
+    bridge.send(json!({"Stream": {
+        "type": "upload_begin",
+        "request": format!("{request}-begin"),
+        "files": [{"name": name, "size": data.len()}],
+    }}));
+    let started = bridge.expect("clip upload started", |v| {
+        v["Stream"]["type"] == "upload_started"
+            && v["Stream"]["request"] == format!("{request}-begin")
+    });
+    let batch = started["Stream"]["batch"].as_u64().unwrap();
+    bridge.send(json!({"Stream": {
+        "type": "upload_chunk",
+        "batch": batch,
+        "file_index": 0,
+        "offset": 0,
+        "data": base64::engine::general_purpose::STANDARD.encode(data),
+    }}));
+    bridge.expect("clip upload progress", |v| {
+        v["Stream"]["type"] == "upload_progress" && v["Stream"]["batch"] == batch
+    });
+    bridge.send(json!({"Stream": {
+        "type": "upload_finish",
+        "request": format!("{request}-finish"),
+        "batch": batch,
+    }}));
+    let done = bridge.expect("clip upload done", |v| {
+        v["Stream"]["type"] == "upload_done"
+            && v["Stream"]["request"] == format!("{request}-finish")
+    });
+    PathBuf::from(done["Stream"]["paths"][0].as_str().unwrap())
+}
+
+/// Dictation (API 3.14) is off until `[dictation]` names a private key
+/// file, and says why. `dictation_transcribe` takes only a clip uploaded
+/// with the stream's upload requests and removes it, with its batch
+/// folder, even when it cannot transcribe. No test has an API key or
+/// reaches OpenAI: the request itself is tested against a local stand-in
+/// in `web_dictation`.
+#[test]
+fn dictation_is_off_until_configured_and_takes_only_uploaded_clips() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = Server::start();
+    let mut bridge = Bridge::start(&server);
+    welcome(&mut bridge);
+    let state = bridge.web(1, "state", json!({}));
+    assert!(
+        state["result"]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op == "dictation"),
+        "{state}"
+    );
+    let status = bridge.web(2, "dictation_status", json!({}));
+    assert_eq!(status["result"]["available"], false, "{status}");
+    assert!(
+        status["result"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("dictation.openai_key_file"),
+        "{status}"
+    );
+    assert_eq!(status["result"]["model"], "gpt-4o-transcribe");
+    assert_eq!(status["result"]["max_bytes"], 25_000_000);
+    assert_eq!(status["result"]["max_seconds"], 300);
+
+    // Off: the uploaded clip is removed all the same.
+    let clip = upload_clip(
+        &mut bridge,
+        "dictation-1",
+        "kelpmux-dictation.webm",
+        b"\x1a\x45\xdf\xa3webm",
+    );
+    assert!(
+        clip.starts_with(server.root.join("cache")),
+        "{}",
+        clip.display()
+    );
+    assert!(clip.is_file());
+    let reply = bridge.web(3, "dictation_transcribe", json!({"path": clip}));
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("dictation is off")),
+        "{reply}"
+    );
+    assert!(!clip.exists());
+    assert!(
+        !clip.parent().unwrap().exists(),
+        "the batch folder goes too"
+    );
+
+    // A recording cancelled after its upload is discarded unsent.
+    let clip = upload_clip(
+        &mut bridge,
+        "dictation-2",
+        "kelpmux-dictation.mp4",
+        b"\0\0\0\x18ftypmp42",
+    );
+    assert!(clip.is_file());
+    let reply = bridge.web(4, "dictation_discard", json!({"path": clip}));
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    assert!(!clip.exists());
+    assert!(!clip.parent().unwrap().exists());
+
+    // A key file open to other users makes dictation unavailable, with
+    // the reason; once private it is available. The key is never echoed.
+    let key = server.root.join("openai-key");
+    let secret = "sk-test-not-a-real-key-0123456789";
+    fs::write(&key, format!("{secret}\n")).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    let config = server.root.join("xdg-config/kelpmux/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "[dictation]\nopenai_key_file = \"{}\"\nlanguage = \"en\"\n",
+            key.display()
+        ),
+    )
+    .unwrap();
+    let mut id = 5;
+    let mut poll = |bridge: &mut Bridge, done: &dyn Fn(&Value) -> bool| loop {
+        let status = bridge.web(id, "dictation_status", json!({}));
+        id += 1;
+        if done(&status["result"]) || id > 200 {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let status = poll(&mut bridge, &|s| s["language"] == "en");
+    assert_eq!(status["result"]["available"], false, "{status}");
+    assert!(
+        status["result"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mode 0644"),
+        "{status}"
+    );
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let status = poll(&mut bridge, &|s| s["available"] == true);
+    assert_eq!(status["result"]["available"], true, "{status}");
+    assert!(status["result"]["reason"].is_null());
+    assert!(!status.to_string().contains(secret));
+    fs::remove_file(&key).unwrap();
+    let status = poll(&mut bridge, &|s| s["available"] == false);
+    assert!(
+        status["result"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{status}"
+    );
+
+    // Only dictation uploads are taken: another file is refused and kept.
+    let other = server.root.join("notes.webm");
+    fs::write(&other, b"keep").unwrap();
+    let mut id = 300;
+    for params in [
+        json!({"path": other}),
+        json!({"path": server.root.join("kelpmux-dictation.webm")}),
+        json!({"path": "relative/kelpmux-dictation.webm"}),
+        json!({}),
+    ] {
+        for method in ["dictation_transcribe", "dictation_discard"] {
+            id += 1;
+            let reply = bridge.web(id, method, params.clone());
+            assert!(reply["error"].is_string(), "{method} {params}: {reply}");
+        }
+    }
+    assert!(other.exists());
+    let reply = bridge.web(400, "dictation_result", json!({"job": 99}));
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no longer known")),
+        "{reply}"
+    );
+}
+
 /// After the browser opts in to `binary-screens`, the bridge forwards each
 /// update's binary screen record right after it, as the server framed it,
 /// and keeps relaying JSON (leases, `Web` replies) as before.
@@ -1904,7 +2088,7 @@ fn file_requests_and_replies_are_relayed_unchanged() {
     }
     assert_eq!(limits["max_read_bytes"], 8 * 1024 * 1024);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 12);
+    assert_eq!(state["result"]["api_minor"], 13);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -2182,7 +2366,7 @@ fn environments_start_report_and_stop() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 12);
+    assert_eq!(state["result"]["api_minor"], 13);
     assert!(
         state["result"]["operations"]
             .as_array()
@@ -2418,7 +2602,7 @@ fn project_status_check_and_delete_run_through_the_bridge() {
     let mut bridge = Bridge::start(&server);
     welcome(&mut bridge);
     let state = bridge.web(1, "state", json!({}));
-    assert_eq!(state["result"]["api_minor"], 12, "{state}");
+    assert_eq!(state["result"]["api_minor"], 13, "{state}");
     assert!(
         state["result"]["operations"]
             .as_array()
