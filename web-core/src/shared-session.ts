@@ -82,6 +82,9 @@ export class SharedSession extends Session {
           (message) => this.port?.postMessage({ type: "host_status", message }),
           this.onAuth,
         ));
+        // Every window shows that the shared connection is reconnecting.
+        native.onTransport = (notice) =>
+          this.port?.postMessage({ type: "host_transport", ...notice });
         const closed = (message?: string) =>
           this.port?.postMessage({ type: "host_closed", message });
         void native
@@ -111,6 +114,11 @@ export class SharedSession extends Session {
         this.onIdle?.(
           data.warning ? { idleFor: data.idleFor, lockAt: data.lockAt } : null,
         );
+      else if (data.type === "transport")
+        this.onTransport?.({
+          reconnecting: data.reconnecting === true,
+          typed: Number.isSafeInteger(data.typed) ? data.typed : 0,
+        });
       else if (data.type === "status") this.onStatus(data.message);
       else if (data.type === "closed") {
         if (data.message) this.onStatus(data.message);
@@ -167,6 +175,7 @@ export class SharedSession extends Session {
     }
     this.pending.clear();
     this.onIdle?.(null);
+    this.onTransport?.({ reconnecting: false, typed: 0 });
     this.ended?.();
   }
   detach() {

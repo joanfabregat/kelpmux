@@ -583,6 +583,7 @@ dependencies = [
  "libc",
  "ring",
  "sentry",
+ "subtle",
  "serde",
  "serde_json",
  "tar",

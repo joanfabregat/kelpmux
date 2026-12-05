@@ -21,6 +21,12 @@ let ssh: HostSession | undefined,
   latest: any;
 let host: View | undefined;
 let signingKey: { credentialId: string; label?: string } | undefined;
+/** The connection tab's relay connection (resumable.ts): reconnecting, and
+ * inputs typed meanwhile, shown in every window. */
+let transport = { reconnecting: false, typed: 0 };
+function transportNotice() {
+  return { type: "transport", ...transport };
+}
 /** Idle lock (decision 163): after `idleWarningMs` without user activity in
  * any window, every window shows a warning; `idleLockMs` later the
  * connection locks. Activity is terminal input and the windows' own
@@ -362,6 +368,7 @@ function stop(message = "Signed out of all KelpMux windows.") {
   views.clear();
   host = undefined;
   signingKey = undefined;
+  transport = { reconnecting: false, typed: 0 };
   idleWarned = false;
   clearTimeout(idleTimer);
   idleTimer = undefined;
@@ -399,6 +406,7 @@ function leave(view: View) {
   view.port.close();
 }
 function replay(view: View) {
+  if (transport.reconnecting || transport.typed) send(view, transportNotice());
   if (!welcome) {
     if (stopped) send(view, { type: "event", event: stopped });
     return;
@@ -633,6 +641,12 @@ async function message(view: View, data: any) {
     } else if (data.type === "host_status") {
       for (const peer of views)
         send(peer, { type: "status", message: data.message });
+    } else if (data.type === "host_transport") {
+      transport = {
+        reconnecting: data.reconnecting === true,
+        typed: Number.isSafeInteger(data.typed) ? data.typed : 0,
+      };
+      for (const peer of views) send(peer, transportNotice());
     } else if (data.type === "host_closed")
       stop(
         data.message ||

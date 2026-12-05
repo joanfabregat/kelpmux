@@ -3,6 +3,11 @@ import { MemoryFileSystem } from "./ssh/memory-fs.mjs";
 import { base64, unbase64, keyBlob } from "./ssh/wire.mjs";
 import type { Connection, Identity, SignInKey } from "./types";
 import { payloadLimit, queueLimit } from "./request-limits";
+import {
+  ResumableStream,
+  browserWakeups,
+  type TransportState,
+} from "./resumable";
 export {
   registeredKeys,
   selectExistingKey,
@@ -14,6 +19,11 @@ export {
 } from "./keys";
 /** SSH-agent progress: OpenSSH listed the identities, or asked one to sign. */
 export type AuthEvent = { type: "list" } | { type: "sign"; identity: Identity };
+/** The relay connection as the page shows it: `reconnecting` while its
+ * WebSocket is down (the SSH session waits in memory), and `typed`, the
+ * inputs (keys, pastes) typed since the cut that the relay has not
+ * acknowledged yet. */
+export type TransportNotice = { reconnecting: boolean; typed: number };
 const encoder = new TextEncoder();
 const runtimeBase = "/vendor/libapps";
 export function sshKey(identity: Identity): string {
@@ -78,6 +88,11 @@ export class Session {
   client = 0;
   signedInKey?: { credentialId: string; label?: string };
   stopped = false;
+  /** The relay connection's state (resumable.ts), inputs typed since it
+   * dropped, and the page's view of both. */
+  transport: TransportState = "open";
+  typed = 0;
+  onTransport?: (notice: TransportNotice) => void;
   controlled = new Set<number>();
   desiredControl = new Set<number>();
   cancelSign?: () => void;
@@ -242,7 +257,11 @@ export class Session {
           "-o",
           "ClearAllForwardings=yes",
           "-o",
-          "ServerAliveInterval=30",
+          // The relay connection notices a dead WebSocket within seconds
+          // and resumes it (resumable.ts); SSH's own keepalive only has to
+          // catch an sshd that stopped answering. It must outlast the
+          // relay's 2-minute grace period: 4 × 60 s without a reply.
+          "ServerAliveInterval=60",
           "-o",
           "ServerAliveCountMax=3",
           "-o",
@@ -271,9 +290,12 @@ export class Session {
     this.send({ Stream: { type: "hello", version: 1 } });
     const exit = await running;
     if (!this.stopped) {
+      // A relay connection that could not be resumed says why.
+      const reason = this.stream?.endReason;
       this.close();
       throw Error(
-        `SSH connection closed (${exit?.status ?? exit?.message ?? "disconnected"}). Reconnect to continue.`,
+        reason ??
+          `SSH connection closed (${exit?.status ?? exit?.message ?? "disconnected"}). Reconnect to continue.`,
       );
     }
   }
@@ -295,44 +317,35 @@ export class Session {
     })) as PublicKeyCredential;
   }
   async openRelay() {
-    const ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ssh");
-    ws.binaryType = "arraybuffer";
-    let callback: any;
-    const queue: ArrayBuffer[] = [];
-    const stream = {
-      write: async (data: Uint8Array) => {
-        const deadline = Date.now() + 10000;
-        for (let offset = 0; offset < data.length; offset += 32768) {
-          while (ws.bufferedAmount > 262144) {
-            if (Date.now() > deadline || ws.readyState !== 1)
-              throw Error("SSH relay stalled");
-            await new Promise((r) => setTimeout(r, 20));
-          }
-          ws.send(data.slice(offset, offset + 32768).buffer as ArrayBuffer);
-        }
+    // Resumable (#156): a dropped WebSocket is replaced under WASSH, which
+    // keeps one byte stream; the relay holds the SSH connection meanwhile.
+    const stream = new ResumableStream({
+      open: () => {
+        const ws = new WebSocket(
+          location.origin.replace(/^http/, "ws") + "/ssh",
+        );
+        ws.binaryType = "arraybuffer";
+        return ws;
       },
-      close: () => ws.close(),
-      onClose: () => {},
-      get onDataAvailable() {
-        return callback;
-      },
-      set onDataAvailable(fn: any) {
-        callback = fn;
-        while (queue.length) fn(queue.shift());
-      },
-    };
-    ws.onmessage = (e) => {
-      if (callback) callback(e.data);
-      else if (queue.length < 16) queue.push(e.data);
-      else ws.close();
-    };
-    ws.onclose = () => stream.onClose?.();
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(Error("Cannot reach SSH relay"));
+      wakeups: browserWakeups,
+      graceMs: (this.config.resume_grace_seconds ?? 120) * 1000,
     });
+    stream.onState = (state) => {
+      this.transport = state;
+      if (state === "open" || state === "closed") this.typed = 0;
+      this.reportTransport();
+    };
     this.stream = stream;
+    await stream.start();
     return stream;
+  }
+  /** Tells the page whether the relay connection is down and how many
+   * inputs typed meanwhile wait to be sent. */
+  private reportTransport() {
+    this.onTransport?.({
+      reconnecting: this.transport === "reconnecting",
+      typed: this.typed,
+    });
   }
   receive(data: Uint8Array) {
     const p = this.wasm.alloc(data.length);
@@ -417,6 +430,13 @@ export class Session {
     queued.set(frame, tty.data.length);
     tty.data = queued;
     this.process.handler.notify_?.();
+    // Typed while the relay connection is down: sent in order once it is
+    // back; the page marks it as waiting until then.
+    const type = message?.Stream?.type;
+    if (this.transport !== "open" && (type === "input" || type === "paste")) {
+      this.typed += 1;
+      this.reportTransport();
+    }
   }
   request(type: string, params: any = {}) {
     if (type === "release") {

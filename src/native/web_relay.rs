@@ -23,10 +23,15 @@ use tungstenite::{
     handshake::server::{ErrorResponse, Request, Response},
     protocol::WebSocketConfig,
 };
+mod resume;
 pub type Assets = &'static [(&'static str, &'static [u8])];
 #[cfg(test)]
 const ASSETS: Assets = &[];
+/// Bound of the WebSocket write queue and of the browser's bytes queued for
+/// sshd, per connection.
 const BUFFER: usize = 1024 * 1024;
+/// Largest WebSocket message (and frame) the relay accepts.
+const MESSAGE: usize = 65536;
 
 fn pinned_key(key: &str) -> Result<Vec<u8>> {
     let encoded = key
@@ -236,7 +241,11 @@ impl Config {
     /// `errors` is present only when a DSN is configured, and each idle
     /// duration only when it is configured (the browser has defaults).
     fn connection(&self) -> Result<serde_json::Value> {
-        let mut value = json!({"origin":self.origin,"rpId":self.origin.trim_start_matches("https://").split(':').next().unwrap_or(""),"hostPublic":self.ssh_host_key,"username":self.username,"command":self.bridge_command,"workspace":self.workspace,"dev":self.dev});
+        // `resume_grace_seconds`: how long the relay keeps a dropped
+        // connection (resume.rs). Its presence also marks pages loaded
+        // before resumable connections as outdated, so they offer a reload
+        // instead of speaking raw SSH to this relay.
+        let mut value = json!({"origin":self.origin,"rpId":self.origin.trim_start_matches("https://").split(':').next().unwrap_or(""),"hostPublic":self.ssh_host_key,"username":self.username,"command":self.bridge_command,"workspace":self.workspace,"dev":self.dev,"resume_grace_seconds":resume::LIMITS.grace.as_secs()});
         if let Some(settings) = self.error_reporting()? {
             let mut errors = json!({"dsn": settings.dsn.as_str()});
             if let Some(environment) = settings.environment {
@@ -346,6 +355,7 @@ fn serve(
     config: &Config,
     target: SocketAddr,
     budget: &Mutex<Budget>,
+    relays: &resume::Resume,
     assets: Assets,
 ) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -394,20 +404,44 @@ fn serve(
             Ok(response)
         };
         let limits = WebSocketConfig::default()
-            .max_message_size(Some(65536))
-            .max_frame_size(Some(65536))
+            .max_message_size(Some(MESSAGE))
+            .max_frame_size(Some(MESSAGE))
             .max_write_buffer_size(BUFFER)
             .write_buffer_size(0);
         let mut ws = accept_hdr_with_config(socket, accept, Some(limits))?;
         let ip = ws.get_ref().peer_addr()?.ip();
+        // The first frame opens a new SSH connection or resumes a dropped
+        // one (resume.rs). A page loaded before resumable connections sends
+        // raw SSH instead: it gets no reply, and its sign-in finds the
+        // relay's configuration changed and offers a reload.
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_secs(10)))?;
+        let Message::Binary(first) = ws.read()? else {
+            return Err("relay frames required".into());
+        };
+        match resume::Frame::decode(&first) {
+            Some(resume::Frame::Hello {
+                version: resume::VERSION,
+            }) => {}
+            Some(resume::Frame::Resume {
+                version: resume::VERSION,
+                token,
+                received,
+            }) => return resume::resume(ws, token, received, relays),
+            Some(resume::Frame::Hello { .. } | resume::Frame::Resume { .. }) => {
+                resume::end(&mut ws, resume::PROTOCOL);
+                return Err("unsupported relay framing version".into());
+            }
+            _ => return Err("relay frames required".into()),
+        }
         if !budget.lock().unwrap().claim_ssh(ip) {
             return Err("SSH connection budget exceeded".into());
         }
+        // Held while the connection lives, including while it waits for a
+        // dropped browser to come back.
         let _permit = SshPermit { budget, ip };
-        let mut tcp = TcpStream::connect_timeout(&target, Duration::from_secs(5))
+        let tcp = TcpStream::connect_timeout(&target, Duration::from_secs(5))
             .inspect_err(|error| bridge_error("relay.ssh_connect", error))?;
-        let mut host_key = HostKeyGate::new(&config.ssh_host_key)?;
-        let handshake_started = Instant::now();
         tcp.set_nonblocking(true)?;
         tcp.set_nodelay(true)?;
         ws.get_mut().set_nonblocking(true)?;
@@ -415,100 +449,7 @@ fn serve(
         // Disabling Nagle only on the SSH leg leaves browser-bound updates
         // waiting for TCP acknowledgements at the reverse proxy.
         ws.get_mut().set_nodelay(true)?;
-        let mut pending = Vec::new();
-        let mut buffer = [0u8; 32768];
-        let mut progress = Instant::now();
-        loop {
-            for _ in 0..8 {
-                match ws.read() {
-                    Ok(Message::Binary(data)) => {
-                        if pending.len() + data.len() > BUFFER {
-                            return Err("relay buffer limit".into());
-                        }
-                        pending.extend_from_slice(&data);
-                        progress = Instant::now();
-                    }
-                    Ok(Message::Close(_)) => return Ok(()),
-                    Ok(Message::Ping(_) | Message::Pong(_)) => {}
-                    Ok(_) => return Err("binary SSH frames required".into()),
-                    Err(tungstenite::Error::Io(e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if !pending.is_empty() {
-                match tcp.write(&pending) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => {
-                        pending.drain(..n);
-                        progress = Instant::now();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            for _ in 0..8 {
-                match tcp.read(&mut buffer) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => {
-                        let verified = host_key
-                            .receive(&buffer[..n])
-                            .inspect_err(|error| bridge_error("relay.ssh_handshake", error))?;
-                        if verified.is_empty() {
-                            continue;
-                        }
-                        match ws.send(Message::Binary(verified.into())) {
-                            Ok(()) => {}
-                            Err(tungstenite::Error::Io(e))
-                                if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                        progress = Instant::now();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            let ws_blocked = match ws.flush() {
-                Ok(()) => false,
-                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    true
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if progress.elapsed() > Duration::from_secs(180) {
-                return Ok(());
-            }
-            if !host_key.checked && handshake_started.elapsed() > Duration::from_secs(15) {
-                return Err("SSH host-key verification timed out".into());
-            }
-            // Wake as soon as either leg has input instead of imposing a
-            // 10 ms sleep on every interactive exchange. Only wait for writes
-            // when backpressure actually left data queued.
-            use std::os::fd::AsRawFd;
-            let mut fds = [
-                libc::pollfd {
-                    fd: ws.get_ref().as_raw_fd(),
-                    events: libc::POLLIN | if ws_blocked { libc::POLLOUT } else { 0 },
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: tcp.as_raw_fd(),
-                    events: libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
-                    revents: 0,
-                },
-            ];
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 10) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
-            }
-        }
+        return resume::relay(ws, tcp, &config.ssh_host_key, relays);
     }
     // Consume the request header before closing a static response. Dropping a
     // TCP socket with unread request bytes causes a reset, which can truncate
@@ -610,6 +551,7 @@ pub fn run_with_assets(path: &Path, assets: Assets) -> Result<()> {
     let config = Arc::new(config);
     let clients = Arc::new(AtomicUsize::new(0));
     let budget = Arc::new(Mutex::new(Budget::default()));
+    let relays = Arc::new(resume::Resume::new(resume::LIMITS));
     eprintln!(
         "Kelpmux static web + SSH byte relay: {} (workspace {})",
         config.origin, config.workspace
@@ -643,8 +585,9 @@ pub fn run_with_assets(path: &Path, assets: Assets) -> Result<()> {
         let config = config.clone();
         let clients = clients.clone();
         let budget = budget.clone();
+        let relays = relays.clone();
         std::thread::spawn(move || {
-            let _ = serve(socket, &config, target, &budget, assets);
+            let _ = serve(socket, &config, target, &budget, &relays, assets);
             budget.lock().unwrap().release(ip);
             clients.fetch_sub(1, Ordering::Relaxed);
         });
@@ -680,7 +623,7 @@ mod tests {
         assert!(budget.claim(ip));
         assert!(!budget.claim_ssh(ip));
     }
-    fn packet(payload: &[u8]) -> Vec<u8> {
+    pub(super) fn packet(payload: &[u8]) -> Vec<u8> {
         let mut padding = 4;
         while !(5 + payload.len() + padding).is_multiple_of(8) {
             padding += 1;
@@ -705,7 +648,7 @@ mod tests {
     /// A server's handshake up to its KEX_ECDH_REPLY (RFC 5656 4 layout,
     /// shared by OpenSSH's hybrid methods): string K_S, string Q_S, string
     /// signature; then bytes the relay must forward untouched.
-    fn exchange(key: &[u8], ephemeral: usize) -> Vec<u8> {
+    pub(super) fn exchange(key: &[u8], ephemeral: usize) -> Vec<u8> {
         let ssh_string = |bytes: &[u8]| {
             let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
             out.extend(bytes);
@@ -797,7 +740,7 @@ mod tests {
         wire.extend(packet(&[31, 255, 255, 255, 255]));
         assert!(gate.receive(&wire).is_err());
     }
-    fn config() -> Config {
+    pub(super) fn config() -> Config {
         Config {
             enabled: true,
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -876,6 +819,7 @@ mod tests {
                 &config(),
                 target_address,
                 &Mutex::new(budget),
+                &resume::Resume::new(resume::LIMITS),
                 ASSETS,
             );
         });
@@ -889,19 +833,35 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let (mut ws, _) = tungstenite::client(request, socket).unwrap();
+        let frame = |frame: resume::Frame| Message::Binary(frame.encode().into());
+        ws.send(frame(resume::Frame::Hello {
+            version: resume::VERSION,
+        }))
+        .unwrap();
+        // sshd's bytes, skipping the token and acknowledgements.
+        let data = |ws: &mut tungstenite::WebSocket<TcpStream>| loop {
+            let message = ws.read().unwrap().into_data();
+            if let Some(resume::Frame::Data { bytes, .. }) = resume::Frame::decode(&message) {
+                return bytes.to_vec();
+            }
+        };
         let mut received = 0;
         while received < expected {
-            if let Message::Binary(bytes) = ws.read().unwrap() {
-                received += bytes.len();
-            }
+            received += data(&mut ws).len();
         }
         let mut relay_times = Vec::new();
         for n in 0..24u8 {
             let at = Instant::now();
-            ws.send(Message::Binary(vec![n].into())).unwrap();
-            assert_eq!(ws.read().unwrap().into_data().as_ref(), &[n]);
+            ws.send(frame(resume::Frame::Data {
+                offset: n as u64,
+                bytes: &[n],
+            }))
+            .unwrap();
+            assert_eq!(data(&mut ws), [n]);
             relay_times.push(at.elapsed().as_secs_f64() * 1000.0);
         }
+        // END, so the relay does not keep the connection for a resume.
+        ws.send(frame(resume::Frame::End(resume::CLOSED))).unwrap();
         drop(ws);
         relay.join().unwrap();
         echo.join().unwrap();
@@ -925,6 +885,7 @@ mod tests {
                 &config,
                 "127.0.0.1:22".parse().unwrap(),
                 &Mutex::new(Budget::default()),
+                &resume::Resume::new(resume::LIMITS),
                 ASSETS,
             )
             .unwrap();
@@ -956,6 +917,9 @@ mod tests {
         assert_eq!(length, response.len() - split);
         let json: serde_json::Value = serde_json::from_slice(&response[split..]).unwrap();
         assert_eq!(json["workspace"], "dev");
+        // The browser's reconnect deadline, and a marker that pages loaded
+        // before resumable connections see as a changed configuration.
+        assert_eq!(json["resume_grace_seconds"], 120);
         if !ASSETS.is_empty() {
             let response =
                 http(b"GET /client-core.wasm HTTP/1.1\r\nHost: terminal.example.com\r\n\r\n");

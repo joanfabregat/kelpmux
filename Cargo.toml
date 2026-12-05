@@ -32,6 +32,9 @@ toml_edit = { version = "0.25.21", default-features = false, features = ["parse"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 ring = "0.17.14"
 tar = { version = "0.4.46", default-features = false }
+# Constant-time comparison of the web relay's resume tokens. Already in the
+# graph through rustls (same version, no dependencies of its own).
+subtle = { version = "2.6.1", default-features = false }
 
 [workspace]
 members = ["crates/server", "crates/protocol", "crates/client"]
