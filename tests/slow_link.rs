@@ -944,8 +944,9 @@ fn an_idle_minute() {
 }
 
 /// The simulated 512 kbit/s link: the browser before #157 (no compression,
-/// no opt-ins), with `Compression=yes` only, with the smaller updates, and
-/// with everything (acknowledgements too).
+/// no opt-ins), with `Compression=yes` only, with the smaller updates, with
+/// everything (acknowledgements too), and with everything but compression
+/// (what compression adds on top).
 const SLOW: &[Mode] = &[
     Mode {
         link: Some(Link { compressed: false }),
@@ -968,6 +969,10 @@ const SLOW: &[Mode] = &[
     Mode {
         name: "zlib+all",
         link: Some(Link { compressed: true }),
+        ..ALL
+    },
+    Mode {
+        link: Some(Link { compressed: false }),
         ..ALL
     },
 ];
