@@ -58,6 +58,8 @@ import {
   useActivityReports,
   type IdleNotice,
 } from "./IdleWarning";
+import { Reconnecting } from "./Reconnecting";
+import type { TransportNotice } from "@kelpcore/web/connection.ts";
 import { OPEN_SETTINGS } from "./Settings";
 import {
   NotificationsButton,
@@ -378,6 +380,8 @@ function App() {
   }, [stopped]);
   /** The shared connection's idle warning (IdleWarning.tsx). */
   const [idle, setIdle] = useState<IdleNotice | null>(null);
+  /** The shared relay connection is reconnecting (Reconnecting.tsx). */
+  const [transport, setTransport] = useState<TransportNotice | null>(null);
   const reportActivity = () => {
     if (store.session instanceof Session) store.session.activity();
   };
@@ -2153,6 +2157,8 @@ function App() {
       },
     );
     session.onIdle = setIdle;
+    session.onTransport = (notice) =>
+      setTransport(notice.reconnecting || notice.typed ? notice : null);
     connectionAttempt.current = session;
     store.session = session;
     try {
@@ -2167,6 +2173,7 @@ function App() {
           if (relay === "changed") setOutdated(true);
         });
         setOnline(false);
+        setTransport(null);
         setConnecting(false);
         setSign(null);
         setSignBusy(false);
@@ -4015,6 +4022,7 @@ function App() {
           />
         )}
         {idle && <IdleWarning notice={idle} onStay={reportActivity} />}
+        <Reconnecting notice={transport} />
       </div>
       {online && !popupPane && (
         <AttentionToasts

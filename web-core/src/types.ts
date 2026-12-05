@@ -72,6 +72,8 @@ export type Connection = {
   /** Present only when the relay sets them; see web/src/idle.ts. */
   idle_warning_minutes?: number;
   idle_lock_minutes?: number;
+  /** How long the relay keeps a dropped connection resumable (120). */
+  resume_grace_seconds?: number;
 };
 export type Identity = {
   version: number;

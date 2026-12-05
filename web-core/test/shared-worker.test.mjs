@@ -860,3 +860,47 @@ test("a cancelled download is forgotten once the server answers the cancel", asy
   assert.equal(known(), 0);
   assert.equal(h.inspect("cancelling.size"), 0);
 });
+
+test("every window learns that the shared connection is reconnecting", async () => {
+  const h = harness(),
+    a = h.attach(),
+    b = h.attach();
+  await h.join(a);
+  await h.join(b);
+  const notices = (view) =>
+    view.messages.filter((message) => message.type === "transport");
+  assert.deepEqual(notices(b), [], "nothing while the connection is fine");
+  await h.send(a, { type: "host_transport", reconnecting: true, typed: 0 });
+  await h.send(a, { type: "host_transport", reconnecting: true, typed: 2 });
+  for (const view of [a, b])
+    assert.deepEqual(notices(view).at(-1), {
+      type: "transport",
+      reconnecting: true,
+      typed: 2,
+    });
+  // Only the connection tab reports its transport.
+  await h.send(b, { type: "host_transport", reconnecting: false, typed: 0 });
+  assert.equal(notices(a).at(-1).reconnecting, true);
+  // A window that joins meanwhile is told at once.
+  const late = h.attach();
+  await h.join(late, { resumeOnly: true });
+  assert.deepEqual(notices(late), [
+    { type: "transport", reconnecting: true, typed: 2 },
+  ]);
+  await h.send(a, { type: "host_transport", reconnecting: false, typed: 0 });
+  assert.deepEqual(notices(late).at(-1), {
+    type: "transport",
+    reconnecting: false,
+    typed: 0,
+  });
+  // A resume that failed ends the connection like any other close.
+  await h.send(a, { type: "host_transport", reconnecting: true, typed: 0 });
+  await h.send(a, {
+    type: "host_closed",
+    message: "The connection to KelpMux dropped and could not be resumed.",
+  });
+  assert.match(lockMessage(b), /could not be resumed/);
+  const after = h.attach();
+  await h.join(after);
+  assert.deepEqual(notices(after), [], "a new connection starts fine");
+});

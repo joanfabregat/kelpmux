@@ -129,6 +129,54 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* ───── Reconnecting (Reconnecting.tsx) ─────
+ * Non-blocking: centred under the top bar, above toasts and below dialogs,
+ * and transparent to the pointer so nothing underneath is unreachable. */
+.reconnecting {
+  position: fixed;
+  top: calc(
+    env(safe-area-inset-top) + var(--app-top, 0px) + 48px +
+      var(--files-bar, 0px)
+  );
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 10px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 14px;
+  border: 1px solid color-mix(in srgb, var(--st-input) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--st-input) 14%, var(--surface-2));
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: var(--fs-md);
+  pointer-events: none;
+}
+.reconnecting-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--st-input);
+  animation: reconnecting-pulse 1.2s ease-in-out infinite;
+}
+.reconnecting-typed {
+  color: var(--text-2);
+}
+@keyframes reconnecting-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reconnecting-dot {
+    animation: none;
+  }
+}
+
 /* ───── Upload dialog ───── */
 .upload-dialog {
   width: min(560px, 100%);
