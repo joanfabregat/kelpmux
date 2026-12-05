@@ -46,7 +46,7 @@ Activity history persists bounded lifecycle metadata separately from terminal hi
 
 Terminal history and search remain in memory. Alternate-screen entry retains a bounded primary-history snapshot for search; revealing that history waits until the application returns to its primary screen. No search text or terminal contents enter the recovery journal.
 
-Pane patches carry checked base/revision numbers and validated changed-cell indices. Full snapshots reset the baseline; backpressured queue replacement uses a snapshot rather than a patch whose base could be missing. Content-free diagnostic counters (`diagnostics`) expose server health without inspecting agent text.
+Pane patches carry checked base/revision numbers and validated changed-cell indices. Full snapshots reset the baseline; every update is built against what the connection was last sent, so a backpressured queue replacement (or an update waiting for an `update-acks` acknowledgement) is a patch against a base the client is sure to hold, never one whose base could be missing. Content-free diagnostic counters (`diagnostics`) expose server health without inspecting agent text.
 
 ## Running the server alone
 

@@ -78,6 +78,8 @@ fn update(panes: Vec<PaneInfo>) -> Update {
         sessions,
         host: None,
         binary_screens: false,
+        delta: None,
+        sequence: None,
     }
 }
 fn screen(cols: u16, rows: u16, text: &str) -> Screen {

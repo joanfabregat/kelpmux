@@ -163,6 +163,17 @@ const MAX_OUTPUT_MESSAGES: usize = 32;
 const MAX_HELD_FILE_REPLIES: usize = 256;
 /// Pause after `accept` fails for lack of descriptors or memory.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+/// `update-acks`: updates a connection may have unacknowledged. Two keep
+/// the link busy while one is applied, and bound how stale the screens a
+/// slow link delivers are: the newest state goes out as each is
+/// acknowledged.
+const ACK_WINDOW: usize = 2;
+/// `update-acks`: with the window full, one more update may go out this
+/// long after the last one, so screens still advance, slowly, while
+/// acknowledgements wait behind a long upload.
+const ACK_PATIENCE: Duration = Duration::from_secs(1);
+/// `update-acks`: beyond this many unacknowledged updates, none goes out.
+const MAX_UNACKED: usize = 64;
 /// The open-file limit the server started with: the server raises its soft
 /// limit and restores this one for its shells.
 static OPEN_FILES: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
@@ -597,9 +608,95 @@ struct StreamClient {
     host: bool,
     /// `binary-screens`: screens go in a binary record after each update.
     binary: bool,
+    /// `screen-edits`: binary records may carry edits.
+    edits: bool,
+    /// `update-delta`: updates may carry only the metadata that changed.
+    delta: bool,
+    /// `update-acks`: updates carry a sequence and wait for room in the
+    /// acknowledgement window.
+    acks: bool,
     panes: Vec<PaneId>,
-    previous: BTreeMap<PaneId, super::stream::PaneSnapshot>,
+    /// What the client holds once it has read every update written to the
+    /// socket, which updates are built against.
+    sent: Baseline,
+    /// What it holds after the update in `Client::update` too, which
+    /// becomes `sent` when that update is taken for writing.
+    pending: Option<Baseline>,
+    /// The next update goes out even if nothing changed (a request changed
+    /// what updates carry).
+    resend: bool,
+    /// `update-acks`: the sequence of the last update written.
+    sequence: u64,
+    /// `update-acks`: the written updates not acknowledged yet, oldest
+    /// first, and when each was written.
+    unacked: VecDeque<(u64, Instant)>,
+}
+/// A connection's screens and the metadata of its last update, as its
+/// client holds them after an update.
+#[derive(Default)]
+struct Baseline {
+    screens: BTreeMap<PaneId, std::sync::Arc<super::stream::PaneSnapshot>>,
+    /// The update's fields without its screens and delta.
     metadata: Option<super::stream::Update>,
+    /// The update's `sequence` (`update-acks`).
+    sequence: Option<u64>,
+}
+impl StreamClient {
+    fn new() -> Self {
+        Self {
+            clipboard: false,
+            session_events: false,
+            host: false,
+            binary: false,
+            edits: false,
+            delta: false,
+            acks: false,
+            panes: Vec::new(),
+            sent: Baseline::default(),
+            pending: None,
+            resend: false,
+            sequence: 0,
+            unacked: VecDeque::new(),
+        }
+    }
+    /// The baseline the next update replaces: the pending update's, or else
+    /// the last written one's.
+    fn latest(&self) -> &Baseline {
+        self.pending.as_ref().unwrap_or(&self.sent)
+    }
+    /// Whether the acknowledgement window lets an update be written now.
+    fn may_send(&self, now: Instant) -> bool {
+        if !self.acks || self.unacked.len() < ACK_WINDOW {
+            return true;
+        }
+        let last = self.unacked.back().map(|(_, at)| *at);
+        self.unacked.len() < MAX_UNACKED
+            && last.is_some_and(|last| now.saturating_duration_since(last) >= ACK_PATIENCE)
+    }
+    /// The update in the slot was taken for writing.
+    fn written(&mut self, now: Instant) {
+        if let Some(pending) = self.pending.take() {
+            self.sent = pending;
+        }
+        if let Some(sequence) = self.sent.sequence.take() {
+            self.sequence = sequence;
+            self.unacked.push_back((sequence, now));
+        }
+    }
+    /// `update_ack`: every written update up to `update` is applied.
+    fn acknowledge(&mut self, update: u64) -> Result<()> {
+        if update > self.sequence {
+            return Err("acknowledged an update not sent".into());
+        }
+        while self
+            .unacked
+            .front()
+            .is_some_and(|(sequence, _)| *sequence <= update)
+        {
+            self.unacked.pop_front();
+        }
+        Ok(())
+    }
 }
 struct PaneLease {
     owner: u64,
@@ -712,7 +809,7 @@ impl Client {
     /// than `MAX_QUEUED_DOWNLOAD_BYTES` of download events in all, so an
     /// update that arrives after them waits for little.
     fn download_room(&self, len: usize) -> bool {
-        self.update.is_none()
+        (self.update.is_none() || !self.may_take_update(Instant::now()))
             && self.output.len() < MAX_OUTPUT_MESSAGES / 2
             && self.queued + len + FILE_REPLY_HEADROOM <= MAX_QUEUED
             && self.download_queued + len <= MAX_QUEUED_DOWNLOAD_BYTES
@@ -730,8 +827,40 @@ impl Client {
             .filter(|(_, counted)| *counted)
             .count()
     }
+    /// Nothing left to write: no queued message and no update that may go
+    /// out (one waiting for an acknowledgement does not count).
     fn idle(&self) -> bool {
-        self.update.is_none() && self.writing.is_none() && self.output.is_empty()
+        (self.update.is_none() || !self.may_take_update(Instant::now()))
+            && self.writing.is_none()
+            && self.output.is_empty()
+    }
+    /// Whether the update slot may be written now (`update-acks` window).
+    fn may_take_update(&self, now: Instant) -> bool {
+        self.stream
+            .as_ref()
+            .is_none_or(|stream| stream.may_send(now))
+    }
+    /// Take the update for writing, when the acknowledgement window has
+    /// room; its baseline becomes the connection's.
+    fn take_update(&mut self) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        if self.update.is_none() || !self.may_take_update(now) {
+            return None;
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream.written(now);
+        }
+        self.update.take()
+    }
+    /// Drop the update in the slot; the next update is built against what
+    /// the client already has.
+    fn drop_update(&mut self) {
+        if let Some(old) = self.update.take() {
+            self.queued = self.queued.saturating_sub(old.len());
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream.pending = None;
+        }
     }
     fn flush(&mut self) -> Result<()> {
         if self.failed {
@@ -747,7 +876,7 @@ impl Client {
                         }
                         Some(bytes)
                     }
-                    None => self.update.take(),
+                    None => self.take_update(),
                 }
                 .map(|v| (v, 0));
             }
@@ -952,21 +1081,18 @@ impl Server {
         })
     }
     /// Deliver a lifecycle event to every connection that opted in. A pending
-    /// replaceable update predates the event, so it is discarded together with
-    /// that connection's baselines; the next update follows the event.
+    /// replaceable update predates the event, so it is discarded; the next
+    /// update, built against what the client already has, follows the event.
     fn session_event(&mut self, event: super::stream::Event) {
         for client in self.clients.values_mut() {
-            let Some(stream) = client.stream.as_mut() else {
-                continue;
-            };
-            if !stream.session_events {
+            if !client
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.session_events)
+            {
                 continue;
             }
-            if let Some(old) = client.update.take() {
-                client.queued = client.queued.saturating_sub(old.len());
-                stream.previous.clear();
-                stream.metadata = None;
-            }
+            client.drop_update();
             // A connection that cannot take a lifecycle event has lost
             // continuity; the next flush disconnects it. Removing it here
             // would invalidate callers that still address the requester.
@@ -1087,15 +1213,7 @@ impl Server {
             if client.stream.is_some() {
                 return Err("connection already initialized".into());
             }
-            client.stream = Some(StreamClient {
-                clipboard: false,
-                session_events: false,
-                host: false,
-                binary: false,
-                panes: Vec::new(),
-                previous: BTreeMap::new(),
-                metadata: None,
-            });
+            client.stream = Some(StreamClient::new());
             client.send(ServerMessage::Stream(welcome))?;
             self.dirty = true;
             return Ok(());
@@ -1131,10 +1249,13 @@ impl Server {
                 {
                     return Err("pane subscription cell budget exceeded".into());
                 }
+                // A client keeps the screens of the panes it stays subscribed
+                // to (it retains an update's `subscribed` screens), so their
+                // baselines stay valid; a newly subscribed pane gets a
+                // snapshot.
                 let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
                 stream.panes = panes;
-                stream.previous.clear();
-                stream.metadata = None;
+                stream.resend = true;
             }
             Request::Claim { pane, takeover } => {
                 let pty = self.panes.get(&pane).ok_or("unknown pane")?;
@@ -1280,11 +1401,14 @@ impl Server {
                 }
             }
             Request::Resync { pane } => {
-                let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
-                if !stream.panes.contains(&pane) {
+                let client = self.clients.get_mut(&id).unwrap();
+                if !client.stream.as_ref().unwrap().panes.contains(&pane) {
                     return Err("pane is not subscribed".into());
                 }
-                stream.previous.remove(&pane);
+                // The pending update may patch the pane too: rebuild it.
+                client.drop_update();
+                client.stream.as_mut().unwrap().sent.screens.remove(&pane);
+                self.dirty = true;
             }
             Request::Acknowledge { notification } => {
                 self.activity.acknowledge(notification)?;
@@ -1296,19 +1420,43 @@ impl Server {
                 let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
                 stream.session_events = enabled;
                 // The next update carries the per-pane session data.
-                stream.metadata = None;
+                stream.resend = true;
             }
             Request::BinaryScreens { enabled } => {
                 // Baselines stay valid: a client applies the next binary patch
                 // to the screen it holds, whichever format delivered it.
                 let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
                 stream.binary = enabled;
-                stream.metadata = None;
+                stream.resend = true;
             }
             Request::HostStatus { enabled } => {
                 let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
                 stream.host = enabled;
-                stream.metadata = None;
+                stream.resend = true;
+            }
+            Request::UpdateDelta { enabled } => {
+                // The next delta builds on the last update written.
+                let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
+                stream.delta = enabled;
+            }
+            Request::ScreenEdits { enabled } => {
+                // Edits apply to the screens the client holds, whichever
+                // message delivered them.
+                let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
+                stream.edits = enabled;
+            }
+            Request::UpdateAcks { enabled } => {
+                // An update written before this request carries no
+                // sequence and is never acknowledged.
+                let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
+                stream.acks = enabled;
+                if !enabled {
+                    stream.unacked.clear();
+                }
+            }
+            Request::UpdateAck { update } => {
+                let stream = self.clients.get_mut(&id).unwrap().stream.as_mut().unwrap();
+                stream.acknowledge(update)?;
             }
             Request::Spawn {
                 request,
@@ -1914,7 +2062,6 @@ impl Server {
         };
         let mut removed = Vec::new();
         for (id, client) in &mut self.clients {
-            let idle = client.idle();
             let Some(stream) = client.stream.as_mut() else {
                 continue;
             };
@@ -1930,7 +2077,7 @@ impl Server {
                 continue;
             }
             stream.panes.retain(|pane| self.panes.contains_key(pane));
-            let mut update = Update {
+            let metadata = Update {
                 epoch: self.epoch.clone(),
                 subscribed: stream.panes.clone(),
                 snapshots: Vec::new(),
@@ -1953,85 +2100,99 @@ impl Server {
                 },
                 host: if stream.host { host.clone() } else { None },
                 binary_screens: stream.binary,
+                delta: None,
+                sequence: None,
             };
-            let mut screens = stream
-                .binary
-                .then(kelpclient_protocol::screens::RecordBuilder::new);
-            stream.panes.retain(|pane| self.panes.contains_key(pane));
-            stream
-                .previous
-                .retain(|pane, _| stream.panes.contains(pane));
-            for pane in &stream.panes {
-                let screen = self.panes[pane].terminal.snapshot();
-                if idle
-                    && stream
-                        .previous
+            let screens: Vec<_> = stream
+                .panes
+                .iter()
+                .map(|pane| (*pane, self.panes[pane].terminal.snapshot()))
+                .collect();
+            // Nothing changed since the update in the slot (or, without
+            // one, the last update written).
+            let latest = stream.latest();
+            if !stream.resend
+                && latest.metadata.as_ref() == Some(&metadata)
+                && screens.iter().all(|(pane, screen)| {
+                    latest
+                        .screens
                         .get(pane)
-                        .is_some_and(|old| old.screen == screen)
-                {
-                    continue;
-                }
-                let patch = if idle {
-                    stream
-                        .previous
-                        .get(pane)
-                        .and_then(|old| super::stream::diff(old, &screen))
-                } else {
-                    None
-                };
-                let revision = if let Some(patch) = patch {
-                    let revision = patch.revision;
-                    match screens.as_mut() {
-                        Some(screens) => screens.patch(&patch, &screen),
-                        None => update.patches.push(patch),
-                    }
-                    revision
-                } else {
-                    match screens.as_mut() {
-                        Some(screens) => screens.snapshot(*pane, 1, &screen),
-                        None => update.snapshots.push(PaneSnapshot {
-                            pane: *pane,
-                            revision: 1,
-                            screen: screen.clone(),
-                        }),
-                    }
-                    1
-                };
-                stream.previous.insert(
-                    *pane,
-                    PaneSnapshot {
-                        pane: *pane,
-                        revision,
-                        screen,
-                    },
-                );
-            }
-            let metadata = Update {
-                epoch: update.epoch.clone(),
-                subscribed: update.subscribed.clone(),
-                snapshots: Vec::new(),
-                patches: Vec::new(),
-                panes: update.panes.clone(),
-                leases: update.leases.clone(),
-                notifications: update.notifications.clone(),
-                vitals: update.vitals.clone(),
-                sessions: update.sessions.clone(),
-                host: update.host.clone(),
-                binary_screens: update.binary_screens,
-            };
-            if update.snapshots.is_empty()
-                && update.patches.is_empty()
-                && screens.as_ref().is_none_or(|screens| screens.is_empty())
-                && stream.metadata.as_ref() == Some(&metadata)
+                        .is_some_and(|old| old.screen == *screen)
+                })
             {
                 continue;
             }
-            stream.metadata = Some(metadata);
+            // Built against what the client has once it has read every
+            // update written, so it replaces the update in the slot.
+            let mut update = metadata.clone();
+            let mut record = stream.binary.then(|| {
+                if stream.edits {
+                    kelpclient_protocol::screens::RecordBuilder::with_edits()
+                } else {
+                    kelpclient_protocol::screens::RecordBuilder::new()
+                }
+            });
+            let mut baseline = Baseline {
+                screens: BTreeMap::new(),
+                metadata: Some(metadata),
+                sequence: None,
+            };
+            for (pane, screen) in screens {
+                let old = stream.sent.screens.get(&pane);
+                if let Some(old) = old.filter(|old| old.screen == screen) {
+                    baseline.screens.insert(pane, old.clone());
+                    continue;
+                }
+                let revision = match (record.as_mut(), old) {
+                    (Some(record), Some(old)) if stream.edits => record.update(pane, old, &screen),
+                    (record, old) => match (
+                        record,
+                        old.and_then(|old| super::stream::diff(old, &screen)),
+                    ) {
+                        (Some(record), Some(patch)) => {
+                            record.patch(&patch, &screen);
+                            patch.revision
+                        }
+                        (Some(record), None) => {
+                            record.snapshot(pane, 1, &screen);
+                            1
+                        }
+                        (None, Some(patch)) => {
+                            let revision = patch.revision;
+                            update.patches.push(patch);
+                            revision
+                        }
+                        (None, None) => {
+                            update.snapshots.push(PaneSnapshot {
+                                pane,
+                                revision: 1,
+                                screen: screen.clone(),
+                            });
+                            1
+                        }
+                    },
+                };
+                baseline.screens.insert(
+                    pane,
+                    std::sync::Arc::new(PaneSnapshot {
+                        pane,
+                        revision,
+                        screen,
+                    }),
+                );
+            }
+            if let Some(previous) = stream.sent.metadata.as_ref().filter(|_| stream.delta) {
+                update = super::stream::delta(previous, &update);
+            }
+            if stream.acks {
+                update.sequence = Some(stream.sequence + 1);
+                baseline.sequence = update.sequence;
+            }
             let packet =
                 wire(&ServerMessage::Stream(Event::Update(update))).and_then(|mut packet| {
                     // The update and its screens are one replaceable packet.
-                    if let Some(screens) = screens {
-                        packet.extend(wire_bytes(screens.finish())?);
+                    if let Some(record) = record {
+                        packet.extend(wire_bytes(record.finish())?);
                     }
                     Ok(packet)
                 });
@@ -2042,6 +2203,8 @@ impl Server {
                     continue;
                 }
             };
+            stream.pending = Some(baseline);
+            stream.resend = false;
             if let Some(old) = client.update.take() {
                 client.queued = client.queued.saturating_sub(old.len());
             }
@@ -3199,6 +3362,71 @@ mod tests {
         // Never ahead of a pending screen update.
         client.update = Some(vec![0; 8]);
         assert!(!client.download_room(16));
+        // Unless the update waits for an acknowledgement (`update-acks`),
+        // which a download must not wait for.
+        let mut stream = StreamClient::new();
+        stream.acks = true;
+        stream.sequence = 2;
+        let now = Instant::now();
+        stream.unacked.extend([(1, now), (2, now)]);
+        client.stream = Some(stream);
+        assert!(client.download_room(16));
+        assert!(client.take_update().is_none());
+        client.stream.as_mut().unwrap().acknowledge(1).unwrap();
+        assert!(!client.download_room(16));
+    }
+
+    #[test]
+    fn the_acknowledgement_window_holds_updates_and_lets_one_through_per_patience() {
+        let mut stream = StreamClient::new();
+        let start = Instant::now();
+        // Without `update-acks`, nothing waits.
+        assert!(stream.may_send(start));
+        stream.acks = true;
+        // An update written before the opt-in carries no sequence.
+        stream.pending = Some(Baseline::default());
+        stream.written(start);
+        assert!(stream.unacked.is_empty() && stream.sequence == 0);
+        for sequence in 1..=2 {
+            assert!(stream.may_send(start));
+            stream.pending = Some(Baseline {
+                sequence: Some(sequence),
+                ..Baseline::default()
+            });
+            stream.written(start);
+        }
+        assert_eq!(stream.sequence, 2);
+        // The window is full until an acknowledgement, or until the last
+        // update written is `ACK_PATIENCE` old.
+        assert!(!stream.may_send(start));
+        assert!(!stream.may_send(start + ACK_PATIENCE - Duration::from_millis(1)));
+        assert!(stream.may_send(start + ACK_PATIENCE));
+        stream.pending = Some(Baseline {
+            sequence: Some(3),
+            ..Baseline::default()
+        });
+        stream.written(start + ACK_PATIENCE);
+        assert!(!stream.may_send(start + ACK_PATIENCE));
+        // An acknowledgement covers every update up to it.
+        stream.acknowledge(2).unwrap();
+        assert_eq!(stream.unacked.len(), 1);
+        assert!(stream.may_send(start + ACK_PATIENCE));
+        assert!(stream.acknowledge(2).is_ok(), "a repeated acknowledgement");
+        assert!(stream.acknowledge(4).is_err(), "an update never written");
+        // At most `MAX_UNACKED`, however patient.
+        let later = start + ACK_PATIENCE * 2;
+        for sequence in 4..=MAX_UNACKED as u64 + 2 {
+            stream.pending = Some(Baseline {
+                sequence: Some(sequence),
+                ..Baseline::default()
+            });
+            stream.written(start);
+        }
+        assert_eq!(stream.unacked.len(), MAX_UNACKED);
+        assert!(!stream.may_send(later));
+        // Turning acknowledgements off releases the window.
+        stream.acks = false;
+        assert!(stream.may_send(start));
     }
 
     #[test]

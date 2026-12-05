@@ -248,6 +248,10 @@ export class Session {
           "-o",
           "IPQoS=none",
           "-o",
+          // zlib on the SSH channel (#157): updates are repetitive JSON
+          // that compresses more than tenfold, worth its CPU on slow links.
+          "Compression=yes",
+          "-o",
           "ConnectionAttempts=1",
           "-o",
           "ConnectTimeout=15",
@@ -352,6 +356,7 @@ export class Session {
       this.close();
       return;
     }
+    for (const message of result.send || []) this.send(message);
     for (const event of result.events) {
       if (event.Web) {
         const request = this.pending.get(event.Web.id);

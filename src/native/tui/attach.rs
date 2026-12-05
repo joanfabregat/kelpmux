@@ -76,6 +76,12 @@ impl Records {
                     match message {
                         ScreenMessage::Snapshot(snapshot) => update.snapshots.push(snapshot),
                         ScreenMessage::Patch(patch) => update.patches.push(patch.into_pane_patch()),
+                        // This client never opts in to `screen-edits`.
+                        ScreenMessage::Edit(_) => {
+                            return Err(
+                                "the workspace server sent an unrequested screen edit".into()
+                            );
+                        }
                     }
                 }
                 update.binary_screens = false;

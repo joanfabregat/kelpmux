@@ -52,3 +52,56 @@ for (let n = 0; n < 1000; n++) {
 console.log(
   "PASS: WASM framing and allocation ABI survive repeated fragmented reconnects",
 );
+
+// Slow-link features (#157): the core returns the requests to send back,
+// the opt-ins for the capabilities a Welcome lists, then an acknowledgement
+// for each update with a sequence.
+{
+  w.reset();
+  const run = (value) => {
+    const body = encoder.encode(JSON.stringify(value));
+    const frame = new Uint8Array(body.length + 4);
+    new DataView(frame.buffer).setUint32(0, body.length);
+    frame.set(body, 4);
+    const p = w.alloc(frame.length);
+    new Uint8Array(w.memory.buffer, p, frame.length).set(frame);
+    w.receive(p, frame.length);
+    w.free(p, frame.length);
+    return JSON.parse(
+      decoder.decode(
+        new Uint8Array(w.memory.buffer, w.output_ptr(), w.output_len()),
+      ),
+    );
+  };
+  const welcome = run({
+    Stream: {
+      type: "welcome",
+      version: 1,
+      client: 1,
+      epoch: "test",
+      capabilities: ["binary-screens", "update-delta", "screen-edits", "update-acks"],
+    },
+  });
+  assert.deepEqual(
+    welcome.send.map((request) => request.Stream.type),
+    ["update_delta", "screen_edits", "update_acks"],
+  );
+  const update = run({
+    Stream: {
+      type: "update",
+      epoch: "test",
+      subscribed: [],
+      snapshots: [],
+      patches: [],
+      panes: [],
+      leases: [],
+      notifications: [],
+      vitals: {},
+      sequence: 1,
+    },
+  });
+  assert.equal(update.error, undefined);
+  assert.deepEqual(update.send, [{ Stream: { type: "update_ack", update: 1 } }]);
+  assert.equal(update.events[0].Stream.sequence, 1);
+}
+console.log("PASS: the WASM core returns its opt-ins and update acknowledgements");

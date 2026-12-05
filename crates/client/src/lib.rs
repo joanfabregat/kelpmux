@@ -191,31 +191,186 @@ pub fn apply(snapshot: &PaneSnapshot, patch: &PanePatch) -> Result<PaneSnapshot>
     validate(&next)?;
     Ok(next)
 }
+/// The slow-link features (#157) a client opts in to when the server's
+/// Welcome lists them. Every one is on by default; tests and measurements
+/// turn them off to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Features {
+    /// `update-delta`: updates carry only the metadata that changed.
+    pub update_delta: bool,
+    /// `screen-edits`: binary records may carry edits (changed cell spans
+    /// and scrolled rows) instead of whole rows.
+    pub screen_edits: bool,
+    /// `update-acks`: the client acknowledges every update, and the server
+    /// keeps at most a small window of them unacknowledged, sending the
+    /// newest state when one is acknowledged.
+    pub update_acks: bool,
+}
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            update_delta: true,
+            screen_edits: true,
+            update_acks: true,
+        }
+    }
+}
+impl Features {
+    /// None: what a client of the stream before #157 negotiated.
+    pub const NONE: Self = Self {
+        update_delta: false,
+        screen_edits: false,
+        update_acks: false,
+    };
+}
+/// The metadata fields an `update-delta` update may keep from the previous
+/// update.
+const KEPT_FIELDS: [&str; 6] = [
+    "panes",
+    "leases",
+    "notifications",
+    "vitals",
+    "sessions",
+    "host",
+];
+/// The list fields an `update-delta` update may send in part, with the key
+/// that identifies their entries.
+const KEYED_FIELDS: [(&str, &str); 3] = [
+    ("panes", "id"),
+    ("notifications", "id"),
+    ("sessions", "pane"),
+];
 #[derive(Default)]
 pub struct Client {
     pub epoch: String,
     pub client: u64,
     pub screens: BTreeMap<PaneId, PaneSnapshot>,
+    /// Which slow-link features to opt in to.
+    pub features: Features,
     incoming: Vec<u8>,
     /// An update with `binary_screens`, waiting for the binary record that
     /// must follow it (KelpServer `binary-screens`).
     pending: Option<Value>,
     /// Welcome `limits.subscribed_cells`, bounding a binary record's cells.
     subscribed_cells: Option<usize>,
+    /// The metadata of the last accepted update, which an `update-delta`
+    /// update builds on.
+    metadata: Option<Value>,
+    /// Stream requests this client core wants sent (opt-ins and update
+    /// acknowledgements), in order; see [`Client::take_outgoing`].
+    outgoing: Vec<Value>,
+}
+fn json_object(key: &str, value: Value) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(key.into(), value);
+    Value::Object(object)
 }
 /// Whether `value` is an update whose screens follow as a binary record.
 fn binary_update(value: &Value) -> bool {
     value["Stream"]["type"] == "update" && value["Stream"]["binary_screens"] == true
 }
 impl Client {
+    /// A client opting in to `features` only.
+    pub fn with_features(features: Features) -> Self {
+        Self {
+            features,
+            ..Self::default()
+        }
+    }
+    /// The stream requests to send, oldest first, as `{"Stream": …}`
+    /// records: the opt-ins of the Welcome's slow-link capabilities, then an
+    /// `update_ack` for each update that carried a `sequence`. The transport
+    /// must send them in this order, after the records it already queued.
+    pub fn take_outgoing(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.outgoing)
+    }
+    fn request(&mut self, request: Value) {
+        self.outgoing.push(json_object("Stream", request));
+    }
+    /// Fills the fields an `update-delta` update left out from the previous
+    /// update's metadata, and removes `delta`, so the update reads as a full
+    /// one.
+    fn expand(&self, event: &mut Value) -> Result<()> {
+        let Some(delta) = event.as_object_mut().and_then(|e| e.remove("delta")) else {
+            return Ok(());
+        };
+        let base = self
+            .metadata
+            .as_ref()
+            .ok_or("update delta without a previous update")?;
+        let invalid = || "invalid update delta".to_string();
+        let object = event.as_object_mut().ok_or_else(invalid)?;
+        let known =
+            |key: &String| key == "keep" || KEYED_FIELDS.iter().any(|(field, _)| field == key);
+        if !delta
+            .as_object()
+            .is_some_and(|delta| delta.keys().all(known))
+        {
+            return Err(invalid());
+        }
+        let keep = match delta.get("keep") {
+            None => &[][..],
+            Some(keep) => keep.as_array().ok_or_else(invalid)?.as_slice(),
+        };
+        for field in keep {
+            let field = field
+                .as_str()
+                .filter(|field| KEPT_FIELDS.contains(field))
+                .filter(|field| delta.get(*field).is_none())
+                .ok_or_else(invalid)?;
+            match &base[field] {
+                Value::Null => object.remove(field),
+                value => object.insert(field.into(), value.clone()),
+            };
+        }
+        for (field, key) in KEYED_FIELDS {
+            let Some(ids) = delta.get(field) else {
+                continue;
+            };
+            let ids = ids
+                .as_array()
+                .filter(|ids| ids.len() <= 4096)
+                .ok_or_else(invalid)?;
+            let entries = |list: &Value| -> Result<BTreeMap<u64, Value>> {
+                list.as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|entry| {
+                        let id = entry[key].as_u64().ok_or_else(invalid)?;
+                        Ok((id, entry.clone()))
+                    })
+                    .collect()
+            };
+            let mut changed = entries(&object.get(field).cloned().unwrap_or(Value::Null))?;
+            let previous = entries(&base[field])?;
+            let mut list = Vec::with_capacity(ids.len());
+            for id in ids {
+                let id = id.as_u64().ok_or_else(invalid)?;
+                let entry = changed
+                    .remove(&id)
+                    .or_else(|| previous.get(&id).cloned())
+                    .ok_or("update delta names an unknown entry")?;
+                list.push(entry);
+            }
+            if !changed.is_empty() {
+                return Err(invalid());
+            }
+            object.insert(field.into(), Value::Array(list));
+        }
+        Ok(())
+    }
     /// Bytes are framed exactly as they are on the existing SSH stdio bridge.
     ///
     /// On a connection that enabled `binary-screens`, an update carrying
     /// `binary_screens: true` is held until the binary record after it, whose
     /// screens are then applied exactly as a JSON update's. The update is
     /// returned with those screens as JSON `snapshots` and `patches` (every
-    /// cell of each changed row) and without `binary_screens`, so consumers
-    /// of the returned events see one format.
+    /// cell of each changed row, or for an edit every changed cell) and
+    /// without `binary_screens`, so consumers of the returned events see one
+    /// format. Likewise an `update-delta` update is returned whole, without
+    /// `delta`. Afterwards, [`Client::take_outgoing`] holds the requests to
+    /// send back (opt-ins after a Welcome, update acknowledgements).
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Value>> {
         if self.incoming.len() + bytes.len() > 2 * MAX_MESSAGE {
             return Err("receive buffer limit".into());
@@ -240,12 +395,18 @@ impl Client {
                 let messages =
                     screens::decode(payload, self.max_cells()).map_err(|e| e.to_string())?;
                 let update = self.pending.take().expect("checked above");
-                events.push(self.accept_screens(update, messages)?);
+                let update = self.accept_screens(update, messages)?;
+                self.acknowledge(&update);
+                events.push(update);
             } else {
                 if self.pending.is_some() {
                     return Err("expected a binary screen record after the update".into());
                 }
-                let value: Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+                let mut value: Value =
+                    serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+                if value["Stream"]["type"] == "update" {
+                    self.expand(&mut value["Stream"])?;
+                }
                 if binary_update(&value) {
                     let empty = |key| value["Stream"][key].as_array().is_some_and(Vec::is_empty);
                     if !empty("snapshots") || !empty("patches") {
@@ -254,6 +415,7 @@ impl Client {
                     self.pending = Some(value);
                 } else {
                     self.accept(&value)?;
+                    self.acknowledge(&value);
                     events.push(value);
                 }
             }
@@ -272,6 +434,13 @@ impl Client {
             .unwrap_or(screens::DEFAULT_MAX_CELLS)
             .min(MAX_CELLS)
     }
+    /// After an accepted update that carries a `sequence` (`update-acks`),
+    /// queue its acknowledgement.
+    fn acknowledge(&mut self, update: &Value) {
+        if let Some(sequence) = update["Stream"]["sequence"].as_u64() {
+            self.request(serde_json::json!({"type": "update_ack", "update": sequence}));
+        }
+    }
     /// Applies a held `binary_screens` update with its decoded record and
     /// returns the update as JSON screens would have carried it.
     fn accept_screens(&mut self, mut update: Value, messages: Vec<ScreenMessage>) -> Result<Value> {
@@ -281,6 +450,17 @@ impl Client {
             match message {
                 ScreenMessage::Snapshot(snapshot) => snapshots.push(snapshot),
                 ScreenMessage::Patch(patch) => patches.push(patch.into_pane_patch()),
+                // An edit becomes the cell patch of what it changed; the
+                // record names each pane once, so its baseline is the
+                // screen this client holds.
+                ScreenMessage::Edit(edit) => patches.push(
+                    edit.to_pane_patch(
+                        self.screens
+                            .get(&edit.pane)
+                            .ok_or("screen edit without its baseline")?,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ),
             }
         }
         let event = &mut update["Stream"];
@@ -314,10 +494,33 @@ impl Client {
                     .as_u64()
                     .filter(|cells| *cells > 0)
                     .map(|cells| usize::try_from(cells).unwrap_or(usize::MAX));
+                // The slow-link opt-ins, for the capabilities the server
+                // lists (an older server disconnects on an unknown request).
+                let listed = |name: &str| {
+                    event["capabilities"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|c| c == name))
+                };
+                for (wanted, capability, request) in [
+                    (self.features.update_delta, "update-delta", "update_delta"),
+                    (
+                        self.features.screen_edits,
+                        screens::EDITS_CAPABILITY,
+                        "screen_edits",
+                    ),
+                    (self.features.update_acks, "update-acks", "update_acks"),
+                ] {
+                    if wanted && listed(capability) {
+                        self.request(serde_json::json!({"type": request, "enabled": true}));
+                    }
+                }
             }
             Some("update") => {
                 if event["binary_screens"] == true {
                     return Err("binary screen update without its record".into());
+                }
+                if event.get("delta").is_some() {
+                    return Err("update delta outside receive".into());
                 }
                 let snapshots = Vec::<PaneSnapshot>::deserialize(&event["snapshots"])
                     .map_err(|e| e.to_string())?;
@@ -568,7 +771,18 @@ impl Client {
         {
             return Err("missing baseline or cell budget".into());
         }
+        if event.get("sequence").is_some_and(|s| s.as_u64().is_none()) {
+            return Err("invalid update sequence".into());
+        }
         self.screens = next;
+        // The next `update-delta` update builds on this one's metadata.
+        let mut metadata = serde_json::Map::new();
+        for field in KEPT_FIELDS {
+            if let Some(value) = event.get(field).filter(|value| !value.is_null()) {
+                metadata.insert(field.into(), value.clone());
+            }
+        }
+        self.metadata = Some(Value::Object(metadata));
         Ok(())
     }
     pub fn selection(&self, pane: u64, start: Point, end: Point) -> Result<String> {
@@ -630,9 +844,13 @@ mod wasm {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn receive(pointer: *const u8, length: usize) {
         let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
-        let value = CLIENT.with(|c| match c.borrow_mut().receive(bytes) {
-            Ok(events) => json!({"events":events}),
-            Err(e) => json!({"error":e}),
+        // `send`: stream requests the transport sends back, in order.
+        let value = CLIENT.with(|c| {
+            let mut client = c.borrow_mut();
+            match client.receive(bytes) {
+                Ok(events) => json!({"events":events,"send":client.take_outgoing()}),
+                Err(e) => json!({"error":e}),
+            }
         });
         OUTPUT.with(|o| *o.borrow_mut() = serde_json::to_vec(&value).unwrap());
     }

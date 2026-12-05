@@ -213,12 +213,12 @@ fn download_events_are_checked() {
 mod binary {
     use super::*;
     use kelpclient_protocol::screens::{self, RecordBuilder};
-    fn frame(payload: &[u8]) -> Vec<u8> {
+    pub(super) fn frame(payload: &[u8]) -> Vec<u8> {
         let mut out = (payload.len() as u32).to_be_bytes().to_vec();
         out.extend_from_slice(payload);
         out
     }
-    fn json_frame(value: &Value) -> Vec<u8> {
+    pub(super) fn json_frame(value: &Value) -> Vec<u8> {
         frame(&serde_json::to_vec(value).unwrap())
     }
     fn welcome() -> Vec<u8> {
@@ -227,7 +227,7 @@ mod binary {
             "capabilities":["binary-screens"],"limits":{"subscriptions":10,"subscribed_cells":100000}}}),
         )
     }
-    fn update(snapshots: &[PaneSnapshot], patches: &[PanePatch], binary: bool) -> Value {
+    pub(super) fn update(snapshots: &[PaneSnapshot], patches: &[PanePatch], binary: bool) -> Value {
         let panes: Vec<PaneInfo> = [1, 2]
             .into_iter()
             .map(|id| PaneInfo {
@@ -253,7 +253,13 @@ mod binary {
             ..Cell::default()
         }
     }
-    fn snapshot(pane: PaneId, revision: u64, cols: u16, rows: u16, seed: u8) -> PaneSnapshot {
+    pub(super) fn snapshot(
+        pane: PaneId,
+        revision: u64,
+        cols: u16,
+        rows: u16,
+        seed: u8,
+    ) -> PaneSnapshot {
         let mut cells = vec![Cell::default(); usize::from(cols) * usize::from(rows)];
         for (i, c) in cells.iter_mut().enumerate().take(usize::from(cols) * 2) {
             *c = cell(
@@ -288,7 +294,7 @@ mod binary {
         }
     }
     /// A patch changing two cells of row 1 (and the cursor).
-    fn patch(base: &PaneSnapshot) -> (PanePatch, PaneSnapshot) {
+    pub(super) fn patch(base: &PaneSnapshot) -> (PanePatch, PaneSnapshot) {
         let cols = usize::from(base.screen.cols);
         let patch = PanePatch {
             pane: base.pane,
@@ -477,6 +483,272 @@ mod binary {
             .unwrap();
         let mut bytes = announce;
         bytes.extend(record);
+        assert!(client.receive(&bytes).is_err());
+    }
+}
+
+// Slow-link features (#157): the opt-ins this core sends, its update
+// acknowledgements, `update-delta` expansion and `screen-edits` records.
+mod slow_link {
+    use super::binary::{frame, json_frame, patch, snapshot, update};
+    use super::*;
+    use kelpclient_protocol::screens::RecordBuilder;
+    fn welcome(capabilities: &[&str]) -> Vec<u8> {
+        json_frame(
+            &json!({"Stream":{"type":"welcome","version":1,"client":7,"epoch":"e",
+            "capabilities":capabilities,"limits":{"subscriptions":10,"subscribed_cells":100000}}}),
+        )
+    }
+    const ALL: [&str; 4] = [
+        "binary-screens",
+        "update-delta",
+        "screen-edits",
+        "update-acks",
+    ];
+    fn opt_in(request: &str) -> Value {
+        json!({"Stream":{"type":request,"enabled":true}})
+    }
+    fn ack(update: u64) -> Value {
+        json!({"Stream":{"type":"update_ack","update":update}})
+    }
+
+    #[test]
+    fn opt_ins_follow_the_welcome_and_the_features() {
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        assert_eq!(
+            client.take_outgoing(),
+            vec![
+                opt_in("update_delta"),
+                opt_in("screen_edits"),
+                opt_in("update_acks")
+            ]
+        );
+        assert!(client.take_outgoing().is_empty());
+        // An older server lists none of them: nothing is sent, since it
+        // would refuse an unknown request.
+        let mut client = Client::default();
+        client.receive(&welcome(&["binary-screens"])).unwrap();
+        assert!(client.take_outgoing().is_empty());
+        let mut client = Client::default();
+        client
+            .receive(&welcome(&["binary-screens", "screen-edits"]))
+            .unwrap();
+        assert_eq!(client.take_outgoing(), vec![opt_in("screen_edits")]);
+        // Features turned off are not requested.
+        let mut client = Client::with_features(Features::NONE);
+        client.receive(&welcome(&ALL)).unwrap();
+        assert!(client.take_outgoing().is_empty());
+        let mut client = Client::with_features(Features {
+            update_acks: false,
+            ..Features::default()
+        });
+        client.receive(&welcome(&ALL)).unwrap();
+        assert_eq!(
+            client.take_outgoing(),
+            vec![opt_in("update_delta"), opt_in("screen_edits")]
+        );
+    }
+
+    #[test]
+    fn updates_with_a_sequence_are_acknowledged_once_applied() {
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        client.take_outgoing();
+        let one = snapshot(1, 1, 8, 3, 0);
+        let two = snapshot(2, 1, 8, 2, 3);
+        let mut first = update(&[one.clone(), two.clone()], &[], false);
+        first["Stream"]["sequence"] = json!(1);
+        client.receive(&json_frame(&first)).unwrap();
+        assert_eq!(client.take_outgoing(), vec![ack(1)]);
+        // A binary update is acknowledged after its record, not before.
+        let (p, next) = patch(&one);
+        let mut second = update(&[], &[], true);
+        second["Stream"]["sequence"] = json!(2);
+        assert!(client.receive(&json_frame(&second)).unwrap().is_empty());
+        assert!(client.take_outgoing().is_empty());
+        client
+            .receive(&frame(&screens::encode_patch(&p, &next.screen)))
+            .unwrap();
+        assert_eq!(client.take_outgoing(), vec![ack(2)]);
+        // Several updates in one read: one acknowledgement each, in order.
+        let mut bytes = Vec::new();
+        for sequence in [3, 4] {
+            let mut empty = update(&[], &[], false);
+            empty["Stream"]["sequence"] = json!(sequence);
+            bytes.extend(json_frame(&empty));
+        }
+        assert_eq!(client.receive(&bytes).unwrap().len(), 2);
+        assert_eq!(client.take_outgoing(), vec![ack(3), ack(4)]);
+        // An update without a sequence needs none; an invalid one fails.
+        client
+            .receive(&json_frame(&update(&[], &[], false)))
+            .unwrap();
+        assert!(client.take_outgoing().is_empty());
+        let mut invalid = update(&[], &[], false);
+        invalid["Stream"]["sequence"] = json!("5");
+        assert!(client.receive(&json_frame(&invalid)).is_err());
+        assert!(client.take_outgoing().is_empty());
+    }
+
+    /// A full update with `panes` 1 and 2 (no screens), notifications and a
+    /// session.
+    fn full() -> Value {
+        let mut event = update(&[], &[], false);
+        event["Stream"]["subscribed"] = json!([]);
+        event["Stream"]["notifications"] = json!([
+            {"id":5,"pane":1,"title":"five","status":"idle","at":1,"read":false,"workspace":"w"},
+            {"id":6,"pane":2,"title":"six","status":"idle","at":2,"read":false,"workspace":"w"},
+            {"id":7,"pane":2,"title":"seven","status":"idle","at":3,"read":true,"workspace":"w"}
+        ]);
+        event["Stream"]["vitals"] =
+            json!({"cpu":3,"memory":null,"swap":null,"disks":[],"date":null,"time":null});
+        event["Stream"]["sessions"] =
+            json!([{"pane":1,"shell":"/bin/sh"},{"pane":2,"shell":"/bin/sh"}]);
+        event
+    }
+
+    #[test]
+    fn update_deltas_expand_to_the_full_update() {
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        client.receive(&json_frame(&full())).unwrap();
+        // Pane 2 renamed, notification 8 added and 5 dropped; leases,
+        // vitals and sessions kept.
+        let mut delta = full();
+        let event = &mut delta["Stream"];
+        let renamed = serde_json::to_value(PaneInfo {
+            id: 2,
+            title: "renamed".into(),
+            ..PaneInfo::default()
+        })
+        .unwrap();
+        let eight = json!({"id":8,"pane":1,"title":"eight","status":"idle","at":4,"read":false,"workspace":"w"});
+        event["panes"] = json!([renamed.clone()]);
+        event["notifications"] = json!([eight.clone()]);
+        for kept in ["leases", "vitals", "sessions"] {
+            event.as_object_mut().unwrap().remove(kept);
+        }
+        event["delta"] = json!({"keep":["leases","vitals","sessions","host"],"panes":[1,2],"notifications":[6,7,8]});
+        let events = client.receive(&json_frame(&delta)).unwrap();
+        let mut expected = full();
+        let event = &mut expected["Stream"];
+        event["panes"][1] = renamed;
+        let notifications = event["notifications"].as_array_mut().unwrap();
+        notifications.remove(0);
+        notifications.push(eight);
+        assert_eq!(events, vec![expected.clone()]);
+        // The next delta builds on the expanded update: nothing changed.
+        let mut same = expected.clone();
+        let event = same["Stream"].as_object_mut().unwrap();
+        for field in ["panes", "leases", "notifications", "vitals", "sessions"] {
+            event.remove(field);
+        }
+        event.insert(
+            "delta".into(),
+            json!({"keep":["panes","leases","notifications","vitals","sessions","host"]}),
+        );
+        let events = client.receive(&json_frame(&same)).unwrap();
+        assert_eq!(events, vec![expected.clone()]);
+        // A kept field the previous update did not have stays absent.
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        let mut plain = full();
+        plain["Stream"].as_object_mut().unwrap().remove("sessions");
+        client.receive(&json_frame(&plain)).unwrap();
+        let mut kept = plain.clone();
+        kept["Stream"]["delta"] = json!({"keep":["sessions"]});
+        let events = client.receive(&json_frame(&kept)).unwrap();
+        assert_eq!(events, vec![plain]);
+    }
+
+    #[test]
+    fn invalid_update_deltas_are_protocol_errors() {
+        let refused = |delta: Value, edit: &dyn Fn(&mut Value)| {
+            let mut client = Client::default();
+            client.receive(&welcome(&ALL)).unwrap();
+            client.receive(&json_frame(&full())).unwrap();
+            let mut event = full();
+            event["Stream"]["delta"] = delta.clone();
+            edit(&mut event["Stream"]);
+            assert!(client.receive(&json_frame(&event)).is_err(), "{delta}");
+        };
+        let nothing = |_: &mut Value| {};
+        refused(json!({"keep":["epoch"]}), &nothing);
+        refused(json!({"keep":[7]}), &nothing);
+        refused(json!({"keep":"panes"}), &nothing);
+        // An ID that neither the update nor the previous one has.
+        refused(json!({"panes":[1,2,3]}), &|event| {
+            event["panes"] = json!([])
+        });
+        // An entry outside the ID list.
+        refused(json!({"panes":[1]}), &|event| {
+            event["panes"] = json!([{"id":2}]);
+        });
+        // An entry without its ID.
+        refused(json!({"notifications":[5]}), &|event| {
+            event["notifications"] = json!([{"title":"x"}]);
+        });
+        refused(json!({"panes":"all"}), &nothing);
+        // A delta before any update.
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        let mut first = full();
+        first["Stream"]["delta"] = json!({"keep":["vitals"]});
+        assert!(client.receive(&json_frame(&first)).is_err());
+        // `accept` takes only expanded updates.
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        assert!(client.accept(&first).is_err());
+        // The expansion is checked like any update: a duplicate pane.
+        refused(json!({"panes":[1,1]}), &|event| event["panes"] = json!([]));
+    }
+
+    #[test]
+    fn screen_edits_apply_to_the_screens_held() {
+        let mut client = Client::default();
+        client.receive(&welcome(&ALL)).unwrap();
+        let mut json_client = Client::default();
+        json_client.receive(&welcome(&[])).unwrap();
+        let one = snapshot(1, 1, 20, 4, 0);
+        let two = snapshot(2, 1, 12, 3, 5);
+        let first = json_frame(&update(&[one.clone(), two.clone()], &[], false));
+        client.receive(&first).unwrap();
+        json_client.receive(&first).unwrap();
+        // Pane 1 scrolls a row up and changes two cells; pane 2 is
+        // unchanged.
+        let mut next = one.screen.clone();
+        next.cells.rotate_left(20);
+        next.cells[3 * 20..].fill(Cell::default());
+        next.cells[5].text = "Q".into();
+        next.cells[3 * 20 + 1].text = "R".into();
+        let mut record = RecordBuilder::with_edits();
+        assert_eq!(record.update(1, &one, &next), 2);
+        let mut bytes = json_frame(&update(&[], &[], true));
+        bytes.extend(frame(&record.finish()));
+        let events = client.receive(&bytes).unwrap();
+        // The event carries the cells that changed, as a cell patch.
+        let patch = PanePatch::deserialize(&events[0]["Stream"]["patches"][0]).unwrap();
+        let expected = PaneSnapshot {
+            pane: 1,
+            revision: 2,
+            screen: next.clone(),
+        };
+        assert_eq!(apply(&one, &patch).unwrap(), expected);
+        json_client
+            .receive(&json_frame(&update(
+                &[],
+                std::slice::from_ref(&patch),
+                false,
+            )))
+            .unwrap();
+        assert_eq!(client.screens, json_client.screens);
+        assert_eq!(client.screens[&1], expected);
+        // An edit whose baseline the client does not hold fails.
+        let mut stale = RecordBuilder::with_edits();
+        stale.update(1, &one, &next);
+        let mut bytes = json_frame(&update(&[], &[], true));
+        bytes.extend(frame(&stale.finish()));
         assert!(client.receive(&bytes).is_err());
     }
 }
