@@ -20,7 +20,6 @@ import "../src/styles/dialogs.css";
 import "../src/styles/kelpmux.css";
 import "../src/styles/mobile.css";
 import "../src/styles/files.css";
-import "../src/styles/tabs.css";
 import "../src/styles/dictation.css";
 
 const query = new URLSearchParams(location.search);
