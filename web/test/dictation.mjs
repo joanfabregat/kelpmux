@@ -152,6 +152,49 @@ for (const [engine, launcher, options] of [
         assert.equal(await page.locator("[data-dictation-reason]").count(), 0);
       }
       assert.equal(await page.evaluate(() => window.micRequests), 0);
+      // The language: Automatic, English and French first; choosing one
+      // saves it with config_set, and the status then names it.
+      const language = page.locator('select[data-config-key="dictation.language"]');
+      assert.equal(await language.inputValue(), "");
+      assert.deepEqual(
+        (await language.locator("option").allInnerTexts()).slice(0, 3),
+        ["Automatic", "English (en)", "French (fr)"],
+      );
+      const statusCalls = () =>
+        page.evaluate(
+          () =>
+            window.calls.filter(([method]) => method === "dictation_status")
+              .length,
+        );
+      const asked = await statusCalls();
+      await language.selectOption("fr");
+      await page.locator("[data-dictation-saved]").waitFor();
+      assert.equal(await language.inputValue(), "fr");
+      assert.deepEqual(
+        (await page.evaluate(() => window.calls)).filter(
+          ([method]) => method === "config_set",
+        ),
+        [["config_set", { changes: { "dictation.language": "fr" } }]],
+      );
+      // The status asked for after the save names the new language.
+      await page.waitForFunction(
+        (asked) =>
+          window.calls.filter(([method]) => method === "dictation_status")
+            .length > asked,
+        asked,
+      );
+      await page.waitForTimeout(100);
+      assert.equal(await language.inputValue(), "fr");
+      const model = page.locator('select[data-config-key="dictation.model"]');
+      assert.equal(await model.inputValue(), "gpt-4o-transcribe");
+      await model.selectOption("gpt-4o-mini-transcribe");
+      await page.waitForFunction(
+        () =>
+          window.calls.filter(([method]) => method === "config_set").length ===
+          2,
+      );
+      await page.locator("[data-dictation-saved]").waitFor();
+      assert.equal(await model.inputValue(), "gpt-4o-mini-transcribe");
       await shot(page, "2-key-command", engine);
       await context.close();
       assert.deepEqual(errors, []);
@@ -205,6 +248,28 @@ for (const [engine, launcher, options] of [
         document.querySelector('[data-pane="2"] .dictation-time')
           ?.textContent === "0:01",
     );
+    // `● 0:01 🎤` inside a red outline: the microphone stays, the time
+    // sits before it.
+    const recording = await page.evaluate(() => {
+      const button = document.querySelector('[data-pane="2"] .dictation-btn');
+      const box = (selector) =>
+        button.querySelector(selector).getBoundingClientRect();
+      const style = getComputedStyle(button);
+      return {
+        dot: box(".dictation-dot").left,
+        time: box(".dictation-time").left,
+        mic: box(".dictation-mic").left,
+        border: style.borderTopColor,
+        red: getComputedStyle(button.querySelector(".dictation-dot"))
+          .backgroundColor,
+        width: button.getBoundingClientRect().width,
+      };
+    });
+    assert.ok(
+      recording.dot < recording.time && recording.time < recording.mic,
+      JSON.stringify(recording),
+    );
+    assert.equal(recording.border, recording.red);
     await shot(page, "4-recording", engine);
 
     // 3. Stop: upload, transcribe, paste one line into terminal 2.
@@ -213,6 +278,24 @@ for (const [engine, launcher, options] of [
       '[data-pane="2"] [data-dictation="transcribing"]',
     );
     assert.equal(await page.evaluate(() => window.liveTracks()), 0);
+    // Transcribing keeps the microphone, the length and the button's
+    // width: the header does not move.
+    const transcribing = await page.evaluate(() => {
+      const button = document.querySelector('[data-pane="2"] .dictation-btn');
+      return {
+        mic: button.querySelectorAll(".dictation-mic").length,
+        spinner: button.querySelectorAll(".dictation-lead .spin").length,
+        time: button.querySelector(".dictation-time")?.textContent,
+        width: button.getBoundingClientRect().width,
+      };
+    });
+    assert.equal(transcribing.mic, 1);
+    assert.equal(transcribing.spinner, 1);
+    assert.match(transcribing.time, /^0:\d\d$/);
+    assert.ok(
+      Math.abs(transcribing.width - recording.width) < 0.5,
+      `${transcribing.width} vs ${recording.width}`,
+    );
     await shot(page, "5-transcribing", engine);
     await page.waitForFunction(() => window.pasted.length === 1);
     assert.deepEqual(await page.evaluate(() => window.pasted), [

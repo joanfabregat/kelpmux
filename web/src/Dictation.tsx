@@ -1,13 +1,16 @@
 // The React side of dictation (dictation.ts): the bridge's status, one
 // recording at a time with Escape to cancel, the microphone button of a
-// terminal's header and of the touch key bar, and the read-only status in
-// Settings. Nothing here handles the OpenAI key: it stays on the server.
+// terminal's header and of the touch key bar, and Settings → Dictation
+// (the status, and the language and model saved to the configuration).
+// Nothing here handles the OpenAI key: it stays on the server.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./status";
 import {
   Dictation,
   commandLine,
   formatElapsed,
+  languageChoices,
+  modelChoices,
   readDictationStatus,
   transcribe,
   type ClipFile,
@@ -15,6 +18,7 @@ import {
   type DictationStatus,
   type RecorderLike,
 } from "./dictation";
+import type { ConfigChanges, SaveResult } from "./user-config";
 
 /** Whether this browser can record audio from a microphone at all (a
  * secure context with MediaRecorder and getUserMedia). */
@@ -185,10 +189,12 @@ function useTicking(on: boolean) {
   }, [on]);
 }
 
-/** The microphone of a terminal's header (and of the touch key bar):
- * idle, a microphone; recording, a red dot with the elapsed time (a click
- * stops and transcribes); transcribing, a spinner. A recording for another
- * terminal shows here as busy. */
+/** The microphone of a terminal's header (and of the touch key bar). The
+ * microphone always shows. Recording, a red rounded outline holds a
+ * pulsing red dot and the elapsed time before it (`● 0:12 🎤`; a click
+ * stops and transcribes); transcribing, the same outline in the accent
+ * colour holds a spinner and the recording's length, so the header does
+ * not move. A recording for another terminal shows here as busy. */
 export function DictationButton({
   control,
   pane,
@@ -207,6 +213,14 @@ export function DictationButton({
   useTicking(mine && state.phase === "recording");
   if (!control.available && state.phase === "idle") return null;
   const phase = mine ? state.phase : "idle";
+  // How long the recording has run, or ran (frozen while transcribing).
+  const elapsed = !mine
+    ? null
+    : state.phase === "recording"
+      ? Date.now() - state.started
+      : state.phase === "transcribing"
+        ? state.elapsed
+        : null;
   const title =
     phase === "recording"
       ? "Stop and transcribe (Ctrl-B m); Escape cancels"
@@ -239,25 +253,35 @@ export function DictationButton({
         control.toggle(pane);
       }}
     >
-      {phase === "recording" && state.phase === "recording" ? (
+      {elapsed !== null && (
         <>
-          <span className="dictation-dot" aria-hidden />
-          <span className="dictation-time">
-            {formatElapsed(Date.now() - state.started)}
+          <span className="dictation-lead" aria-hidden>
+            {phase === "recording" ? (
+              <span className="dictation-dot" />
+            ) : (
+              <Icon name="loader-circle" size="sm" className="spin" />
+            )}
           </span>
+          <span className="dictation-time">{formatElapsed(elapsed)}</span>
         </>
-      ) : phase === "transcribing" ? (
-        <Icon name="loader-circle" size="sm" className="spin" />
-      ) : (
-        <Icon name="mic" size="sm" />
       )}
+      <Icon name="mic" size="sm" className="dictation-mic" />
     </button>
   );
 }
 
-/** Settings → Dictation: whether dictation is on, and why not. Read-only:
- * the key and the model are configured on the server only. */
-export function DictationSettings({ control }: { control: DictationControl }) {
+/** Settings → Dictation: whether dictation is on, and why not, and the
+ * language spoken and the model, saved to the configuration file through
+ * `config_set` (`save`). The key is configured in the file only. */
+export function DictationSettings({
+  control,
+  save,
+}: {
+  control: DictationControl;
+  /** Saves configuration changes (Settings → Files & folders does the
+   * same); without it the language and the model are shown only. */
+  save?: (changes: ConfigChanges) => Promise<SaveResult | null>;
+}) {
   const { status, refresh } = control;
   // Opening this section asks again: the key settings may have just changed.
   useEffect(() => refresh(), [refresh]);
@@ -293,14 +317,21 @@ export function DictationSettings({ control }: { control: DictationControl }) {
           {control.reason}
         </div>
       )}
+      {status && save && (
+        <DictationChoices status={status} save={save} refresh={refresh} />
+      )}
       {status && (
         <dl className="info-list">
           <dt>Service</dt>
           <dd>OpenAI speech to text</dd>
-          <dt>Model</dt>
-          <dd className="mono">{status.model || "—"}</dd>
-          <dt>Language</dt>
-          <dd>{status.language || "Detected"}</dd>
+          {!save && (
+            <>
+              <dt>Model</dt>
+              <dd className="mono">{status.model || "—"}</dd>
+              <dt>Language</dt>
+              <dd>{status.language || "Detected"}</dd>
+            </>
+          )}
           {status.keySource === "command" && status.keyCommand ? (
             <>
               <dt>Key command</dt>
@@ -323,11 +354,114 @@ export function DictationSettings({ control }: { control: DictationControl }) {
       <p className="setting-hint">
         The recording is uploaded to the server over this SSH connection, and
         the server sends it to OpenAI to be transcribed: your voice leaves the
-        server for OpenAI. The API key stays on the server; set it, the model
-        and the language in <span className="mono">[dictation]</span> of the
-        KelpMux configuration file (<span className="mono">kelpmux config
-        path</span>).
+        server for OpenAI. The API key stays on the server: set it in{" "}
+        <span className="mono">[dictation]</span> of the KelpMux
+        configuration file (<span className="mono">kelpmux config
+        path</span>), where the language and the model are saved too.
       </p>
     </>
+  );
+}
+
+/** The language spoken and the model, each saved as soon as it is chosen.
+ * The status shows the configuration in effect; a choice shows at once
+ * and stays until the status after the save arrives. */
+function DictationChoices({
+  status,
+  save,
+  refresh,
+}: {
+  status: DictationStatus;
+  save: (changes: ConfigChanges) => Promise<SaveResult | null>;
+  refresh: () => void;
+}) {
+  const [pending, setPending] = useState<{ key: string; value: string } | null>(
+    null,
+  );
+  const [problem, setProblem] = useState("");
+  const [saved, setSaved] = useState(false);
+  const saving = useRef(false);
+  // The status after a save replaces the choice shown meanwhile.
+  useEffect(() => {
+    if (!saving.current) setPending(null);
+  }, [status]);
+  const language =
+    pending?.key === "dictation.language" ? pending.value : status.language || "";
+  const model = pending?.key === "dictation.model" ? pending.value : status.model;
+  const choose = async (key: string, value: string) => {
+    if (saving.current) return;
+    saving.current = true;
+    setPending({ key, value });
+    setProblem("");
+    setSaved(false);
+    const result = await save({ [key]: value }).catch(() => null);
+    saving.current = false;
+    if (!result?.saved) {
+      setPending(null);
+      // A failed request is reported where the request failed.
+      if (result)
+        setProblem(
+          result.errors.map((error) => error.message).join(" ") ||
+            "The configuration was not saved.",
+        );
+      return;
+    }
+    setSaved(true);
+    refresh();
+  };
+  return (
+    <div className="dictation-choices">
+      <label className="upload-folder">
+        Language you speak
+        <select
+          aria-label="Dictation language"
+          data-config-key="dictation.language"
+          value={language}
+          disabled={!!pending}
+          onChange={(event) => void choose("dictation.language", event.target.value)}
+        >
+          {languageChoices(status.language).map(([code, name]) => (
+            <option key={code} value={code}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="setting-hint">
+        Naming it helps accuracy: Automatic lets OpenAI guess each clip's
+        language, which can go wrong on a short clip.
+      </p>
+      <label className="upload-folder">
+        Model
+        <select
+          aria-label="Dictation model"
+          data-config-key="dictation.model"
+          value={model}
+          disabled={!!pending}
+          onChange={(event) => void choose("dictation.model", event.target.value)}
+        >
+          {modelChoices(status.model).map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="setting-hint">
+        <span className="mono">gpt-4o-mini-transcribe</span> is cheaper;{" "}
+        <span className="mono">whisper-1</span> is the older model.
+      </p>
+      {saved && !pending && (
+        <p className="config-saved" role="status" data-dictation-saved>
+          <Icon name="circle-check" size="sm" /> Saved to the configuration
+          file
+        </p>
+      )}
+      {problem && (
+        <div className="notice error" role="alert" data-dictation-problem>
+          {problem}
+        </div>
+      )}
+    </div>
   );
 }

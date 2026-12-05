@@ -1370,6 +1370,16 @@ mod tests {
             content_type: "audio/mp4",
             bytes: b"\x00\x00\x00\x20ftypmp42".to_vec(),
         };
+        // The configured language goes to OpenAI as the `language` field
+        // (without it OpenAI guesses the language of each clip).
+        let sent = String::from_utf8_lossy(&body);
+        assert!(
+            sent.contains(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+            )),
+            "{sent}"
+        );
+        assert!(sent.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"));
         assert_eq!(body, form(&boundary, &settings, &clip));
         // The result is delivered once.
         assert!(

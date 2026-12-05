@@ -1971,11 +1971,51 @@ fn dictation_is_off_until_configured_and_takes_only_uploaded_clips() {
             .unwrap()
             .contains("openai_key_command = [\"/bin/sh\"")
     );
+    // The language and the model are set from the web client, checked as
+    // in the file, and the status follows; the key command stays. (Request
+    // ids only grow, so this part counts from 1000.)
+    fn status_until(bridge: &mut Bridge, id: &mut u64, done: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            *id += 1;
+            let status = bridge.web(*id, "dictation_status", json!({}));
+            if done(&status["result"]) || *id >= 1400 {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let mut id = 1000;
+    let change = |bridge: &mut Bridge, id: &mut u64, changes: Value| {
+        *id += 1;
+        bridge.web(*id, "config_set", json!({ "changes": changes }))
+    };
+    let saved = change(&mut bridge, &mut id, json!({"dictation.language": "en"}));
+    assert_eq!(saved["result"]["saved"], true, "{saved}");
+    let status = status_until(&mut bridge, &mut id, |s| s["language"] == "en");
+    assert_eq!(status["result"]["language"], "en", "{status}");
+    let refused = change(&mut bridge, &mut id, json!({"dictation.language": "SV"}));
+    assert_eq!(refused["result"]["saved"], false, "{refused}");
+    assert_eq!(refused["result"]["errors"][0]["key"], "dictation.language");
+    let saved = change(
+        &mut bridge,
+        &mut id,
+        json!({"dictation.model": "whisper-1", "dictation.language": ""}),
+    );
+    assert_eq!(saved["result"]["saved"], true, "{saved}");
+    let status = status_until(&mut bridge, &mut id, |s| s["model"] == "whisper-1");
+    assert_eq!(status["result"]["model"], "whisper-1", "{status}");
+    assert!(status["result"]["language"].is_null(), "{status}");
+    assert_eq!(status["result"]["key_source"], "command");
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("openai_key_command = [\"/bin/sh\"")
+    );
 
     // Only dictation uploads are taken: another file is refused and kept.
     let other = server.root.join("notes.webm");
     fs::write(&other, b"keep").unwrap();
-    let mut id = 300;
+    let mut id = 2000;
     for params in [
         json!({"path": other}),
         json!({"path": server.root.join("kelpmux-dictation.webm")}),
@@ -1989,7 +2029,7 @@ fn dictation_is_off_until_configured_and_takes_only_uploaded_clips() {
         }
     }
     assert!(other.exists());
-    let reply = bridge.web(400, "dictation_result", json!({"job": 99}));
+    let reply = bridge.web(2400, "dictation_result", json!({"job": 99}));
     assert!(
         reply["error"]
             .as_str()

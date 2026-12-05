@@ -57,7 +57,8 @@ export type ConfigPanelProps = {
   github: Rpc | null;
   /** The bridge's archive operations, when it offers them (API minor 11). */
   archive?: Rpc | null;
-  /** Dictation (Dictation.tsx): its status, read-only. */
+  /** Dictation (Dictation.tsx): its status; its language and model are
+   * saved with `saveUserConfig`. */
   dictation?: DictationControl;
   /** A touch device: the hardware keyboard setting applies. */
   touch: boolean;
@@ -309,7 +310,7 @@ export function ConfigPanel({
       </section>
       <section hidden={settingsSection !== "dictation"}>
         {settingsSection === "dictation" && dictation && (
-          <DictationSettings control={dictation} />
+          <DictationSettings control={dictation} save={saveUserConfig} />
         )}
       </section>
       <section hidden={settingsSection !== "keys"}>{keyContent}</section>

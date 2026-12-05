@@ -78,6 +78,55 @@ export function readDictationStatus(value: any): DictationStatus | null {
   };
 }
 
+/** The languages Settings → Dictation offers (ISO 639-1 codes, as
+ * `dictation.language` takes them): Automatic, English and French first,
+ * then other common ones. */
+export const DICTATION_LANGUAGES: readonly (readonly [string, string])[] = [
+  ["", "Automatic"],
+  ["en", "English"],
+  ["fr", "French"],
+  ["es", "Spanish"],
+  ["ca", "Catalan"],
+  ["de", "German"],
+  ["it", "Italian"],
+  ["pt", "Portuguese"],
+  ["nl", "Dutch"],
+  ["sv", "Swedish"],
+  ["pl", "Polish"],
+  ["ru", "Russian"],
+  ["uk", "Ukrainian"],
+  ["ja", "Japanese"],
+  ["zh", "Chinese"],
+  ["ko", "Korean"],
+  ["ar", "Arabic"],
+  ["hi", "Hindi"],
+];
+
+/** OpenAI's transcription models, the default first. */
+export const DICTATION_MODELS: readonly string[] = [
+  "gpt-4o-transcribe",
+  "gpt-4o-mini-transcribe",
+  "whisper-1",
+];
+
+/** The language choices as `[code, label]`, with `current` added when the
+ * configuration names a code the list does not have. */
+export function languageChoices(current: string | null): [string, string][] {
+  const choices = DICTATION_LANGUAGES.map(
+    ([code, name]): [string, string] => [code, code ? `${name} (${code})` : name],
+  );
+  if (current && !choices.some(([code]) => code === current))
+    choices.push([current, current]);
+  return choices;
+}
+
+/** The model choices, with `current` added when it is another model. */
+export function modelChoices(current: string): string[] {
+  return current && !DICTATION_MODELS.includes(current)
+    ? [...DICTATION_MODELS, current]
+    : [...DICTATION_MODELS];
+}
+
 /** A key command as one line to read, each element quoted when a shell
  * would split or expand it (the server runs it without a shell). */
 export function commandLine(argv: string[]): string {
@@ -97,8 +146,9 @@ export type DictationState =
   | { phase: "starting"; pane: number }
   /** Recording since `started` (milliseconds, the controller's clock). */
   | { phase: "recording"; pane: number; started: number }
-  /** Uploading the clip and waiting for its transcript. */
-  | { phase: "transcribing"; pane: number };
+  /** Uploading the clip and waiting for its transcript; `elapsed` is how
+   * long the recording ran (milliseconds), shown frozen meanwhile. */
+  | { phase: "transcribing"; pane: number; elapsed: number };
 
 /** Recorder types in order of preference: Chrome and Firefox record WebM
  * with Opus, Safari MP4; OpenAI takes all of them. */
@@ -424,10 +474,10 @@ export class Dictation {
   /** Ends the recording; it is then uploaded and transcribed. */
   stop(notice = "") {
     if (this.state.phase !== "recording" || !this.recorder) return;
-    const { pane } = this.state;
+    const { pane, started } = this.state;
     this.notice = notice;
     this.clearTimer();
-    this.set({ phase: "transcribing", pane });
+    this.set({ phase: "transcribing", pane, elapsed: Math.max(0, this.now() - started) });
     try {
       this.recorder.stop();
     } catch {
@@ -473,7 +523,13 @@ export class Dictation {
     if (this.notice) this.deps.onNotice(this.notice);
     // A recorder that stopped by itself (the microphone went away) was not
     // stopped through `stop`.
-    if (this.state.phase !== "transcribing") this.set({ phase: "transcribing", pane });
+    if (this.state.phase !== "transcribing")
+      this.set({
+        phase: "transcribing",
+        pane,
+        elapsed:
+          this.state.phase === "recording" ? Math.max(0, this.now() - this.state.started) : 0,
+      });
     const abort = new AbortController();
     this.abort = abort;
     try {

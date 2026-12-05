@@ -128,7 +128,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ),
     (
         "dictation",
-        "Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` or `dictation.openai_key_command` is set. The bridge reads the API key from that file, or runs that command, for each transcription, and sends the key to `api.openai.com` only: never to the browser, the web relay, another file or a log. These keys are edited here only, never from the web client.",
+        "Dictation in the web client: a clip recorded in the browser goes over the SSH connection to the web bridge, which sends it to OpenAI's speech-to-text API (`POST https://api.openai.com/v1/audio/transcriptions`); the transcript is pasted into the terminal the recording started in, without Enter. The audio leaves this machine for OpenAI. Off unless `dictation.openai_key_file` or `dictation.openai_key_command` is set. The bridge reads the API key from that file, or runs that command, for each transcription, and sends the key to `api.openai.com` only: never to the browser, the web relay, another file or a log. The key file and the key command are edited here only, never from the web client; the model and the language can also be chosen in its Settings, **Dictation**.",
     ),
 ];
 
@@ -278,7 +278,7 @@ pub const KEYS: &[Key] = &[
         kind: Kind::Text,
         default: "\"gpt-4o-transcribe\"",
         example: Some("\"gpt-4o-mini-transcribe\""),
-        doc: "The OpenAI transcription model, such as `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`: 1–64 letters, digits, `-`, `_` and `.`. Empty uses the default.",
+        doc: "The OpenAI transcription model, such as `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`: 1–64 letters, digits, `-`, `_` and `.`. Empty uses the default. The web client's Settings, **Dictation** sets it too.",
         applies: "Immediately: the next transcription uses it.",
     },
     Key {
@@ -287,7 +287,7 @@ pub const KEYS: &[Key] = &[
         kind: Kind::Text,
         default: "\"\"",
         example: Some("\"en\""),
-        doc: "The language spoken, as a two-letter ISO 639-1 code such as `en` or `fr`; naming it helps accuracy and speed. Empty lets the model detect the language of each clip.",
+        doc: "The language spoken, as a two-letter ISO 639-1 code such as `en` or `fr`; naming it helps accuracy and speed. Empty lets the model detect the language of each clip, which can pick the wrong one on a short clip. The web client's Settings, **Dictation** sets it too.",
         applies: "Immediately: the next transcription uses it.",
     },
 ];
@@ -2158,6 +2158,11 @@ pub struct Change {
     pub value: Vec<String>,
 }
 
+/// The text keys the web client may set (`config_set`): how dictation
+/// transcribes, which the bridge checks like the file's own values. They
+/// choose nothing that runs or is read.
+pub const WEB_TEXT_KEYS: &[&str] = &["dictation.language", "dictation.model"];
+
 /// Reads `{"files.root": "~", "files.extra_roots": ["/mnt/data"], …}`.
 pub fn changes(params: &Json) -> std::result::Result<Vec<Change>, String> {
     let object = params
@@ -2169,14 +2174,23 @@ pub fn changes(params: &Json) -> std::result::Result<Vec<Change>, String> {
     object
         .iter()
         .map(|(name, value)| {
-            // `[github]` and `[dictation]` name programs this account runs
-            // and where its keys are: they are edited in
-            // the file only, never from a browser.
+            // `[github]`, `[archive]` and the dictation key name programs
+            // this account runs and files it reads: they are edited in the
+            // file only, never from a browser. Of the text keys, only
+            // [`WEB_TEXT_KEYS`] (how dictation transcribes) are.
             let key = key(name)
-                .filter(|key| matches!(key.kind, Kind::Folder | Kind::FolderList | Kind::PortRange))
+                .filter(|key| {
+                    matches!(key.kind, Kind::Folder | Kind::FolderList | Kind::PortRange)
+                        || (key.kind == Kind::Text && WEB_TEXT_KEYS.contains(&name.as_str()))
+                })
                 .ok_or_else(|| format!("`{name}` cannot be changed here"))?;
             let value = match (key.kind, value) {
-                (Kind::Folder | Kind::PortRange, Json::String(text)) => vec![text.clone()],
+                (Kind::Text, Json::String(text)) if text.len() > MAX_PATH => {
+                    return Err(format!("`{name}` is too long"));
+                }
+                (Kind::Folder | Kind::PortRange | Kind::Text, Json::String(text)) => {
+                    vec![text.clone()]
+                }
                 (Kind::FolderList, Json::Array(items)) if items.len() <= 64 => items
                     .iter()
                     .map(|item| item.as_str().map(str::to_owned))
@@ -3255,13 +3269,55 @@ mod tests {
                 "{expected} in {problems:?}"
             );
         }
-        // The web client cannot change them; the key never goes through it.
-        for key in [
-            "dictation.openai_key_file",
-            "dictation.model",
-            "dictation.language",
-        ] {
+        // The web client cannot change where the key comes from; the key
+        // never goes through it.
+        for key in ["dictation.openai_key_file", "dictation.openai_key_command"] {
             assert!(changes(&json!({ key: "x" })).is_err(), "{key}");
+        }
+        // It sets the language and the model, checked as in the file, and
+        // they land under their documentation.
+        let set = |text: &str, change: Json| edit(text, &changes(&change).unwrap(), &env(home));
+        let text = set(&template(), json!({"dictation.language": "fr"})).unwrap();
+        assert!(text.contains("\nlanguage = \"fr\"\n"), "{text}");
+        assert!(!text.contains("# language = \"\""), "{text}");
+        let config = validate(&text, &env(home)).unwrap();
+        assert_eq!(config.dictation.language.as_deref(), Some("fr"));
+        let text = set(&text, json!({"dictation.language": ""})).unwrap();
+        assert_eq!(
+            validate(&text, &env(home)).unwrap().dictation.language,
+            None
+        );
+        let text = set(&text, json!({"dictation.model": "whisper-1"})).unwrap();
+        assert_eq!(
+            validate(&text, &env(home)).unwrap().dictation.model,
+            "whisper-1"
+        );
+        for (change, key) in [
+            (json!({"dictation.language": "sv "}), "dictation.language"),
+            (json!({"dictation.language": "SV"}), "dictation.language"),
+            (json!({"dictation.language": "swe"}), "dictation.language"),
+            (
+                json!({"dictation.model": "gpt 4o\r\nX: y"}),
+                "dictation.model",
+            ),
+        ] {
+            let errors = set(&text, change.clone()).unwrap_err();
+            assert_eq!(errors[0].key.as_deref(), Some(key), "{change}");
+        }
+        assert!(changes(&json!({"dictation.language": ["fr"]})).is_err());
+        assert!(changes(&json!({"dictation.model": "x".repeat(5000)})).is_err());
+        // Other text keys stay file-only: they name what runs.
+        for key in [
+            "github.auth",
+            "github.token_command",
+            "archive.token_command",
+        ] {
+            assert!(
+                changes(&json!({ key: "gh" }))
+                    .unwrap_err()
+                    .contains("cannot be changed here"),
+                "{key}"
+            );
         }
         // The default file documents the section with every key commented out.
         let text = template();

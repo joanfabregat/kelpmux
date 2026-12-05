@@ -2,7 +2,8 @@
 // terminals' headers and on the touch key bar, Settings → Dictation and
 // the toasts), against a fake bridge (test/dictation.mjs). Nothing reaches
 // OpenAI: the fake `dictation_*` methods answer as the bridge does.
-// `?status=off|bad|on` sets the bridge's status; `?fail=1` makes the
+// `?status=off|bad|on|command` sets the bridge's status (`config_set`
+// changes its language and model); `?fail=1` makes the
 // transcription fail as OpenAI refusing the key does; `?deny=1` refuses
 // the microphone. The page records in `window`: `calls` (bridge requests),
 // `uploads` (name, size and first bytes of each clip), `pasted` ([pane,
@@ -164,6 +165,33 @@ async function upload(file: any, signal: AbortSignal) {
   return `/home/joan/.cache/kelpserver/uploads/batch-1/${file.name}`;
 }
 
+// `config_set` as the bridge answers it for the dictation keys: the
+// language is two lowercase letters or empty, the status follows.
+async function save(changes: Record<string, string | string[]>) {
+  w.calls.push(["config_set", { changes }]);
+  await pause(20);
+  const [[key, value]] = Object.entries(changes);
+  if (key === "dictation.language") {
+    if (typeof value !== "string" || !/^([a-z]{2})?$/.test(value))
+      return {
+        saved: false,
+        errors: [
+          {
+            key,
+            line: 1,
+            column: 1,
+            message:
+              "`dictation.language` must be a two-letter ISO 639-1 code in lowercase, such as \"en\", or empty",
+          },
+        ],
+        config: null,
+      };
+    status.language = value || null;
+  } else if (key === "dictation.model") status.model = value;
+  else throw Error(`\`${key}\` cannot be changed here`);
+  return { saved: true, errors: [], config: null };
+}
+
 const panes = [
   { id: 1, number: 1, title: "shell" },
   { id: 2, number: 2, title: "codex" },
@@ -219,7 +247,7 @@ function App() {
         }
       />
       <section className="modal config-modal" data-settings>
-        <DictationSettings control={dictation} />
+        <DictationSettings control={dictation} save={save} />
       </section>
     </div>
   );

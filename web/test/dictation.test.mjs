@@ -6,7 +6,9 @@ import {
   clipName,
   dictationText,
   formatElapsed,
+  languageChoices,
   microphoneError,
+  modelChoices,
   readDictationStatus,
   recordingType,
   transcribe,
@@ -88,6 +90,27 @@ test("the status says how the key is read, never more", () => {
     readDictationStatus({ available: false, key_source: "other" }).keySource,
     null,
   );
+});
+
+test("the language list starts with Automatic, English and French", () => {
+  const choices = languageChoices(null);
+  assert.deepEqual(choices.slice(0, 3), [
+    ["", "Automatic"],
+    ["en", "English (en)"],
+    ["fr", "French (fr)"],
+  ]);
+  // Every code is one the server accepts.
+  for (const [code] of choices.slice(1)) assert.match(code, /^[a-z]{2}$/);
+  assert.equal(new Set(choices.map(([code]) => code)).size, choices.length);
+  // A code set in the file and missing from the list is still shown.
+  assert.deepEqual(languageChoices("fr"), choices);
+  assert.deepEqual(languageChoices("eu").at(-1), ["eu", "eu"]);
+  assert.deepEqual(modelChoices("gpt-4o-transcribe"), [
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "whisper-1",
+  ]);
+  assert.equal(modelChoices("my-model").at(-1), "my-model");
 });
 
 test("key commands read as one line, quoted where a shell would", () => {
@@ -286,7 +309,7 @@ function harness(overrides = {}) {
 }
 
 test("a recording is transcribed and pasted into the terminal it started in", async () => {
-  const { dictation, log } = harness();
+  const { dictation, log, tick } = harness();
   assert.equal(dictation.state.phase, "idle");
   assert.equal(log.asked, 0, "the microphone is asked for only on a user action");
   dictation.toggle(3);
@@ -300,8 +323,11 @@ test("a recording is transcribed and pasted into the terminal it started in", as
   assert.equal(recorder.timeslice, 1000);
   assert.equal(log.timers[0].ms, 300_000);
   recorder.emit("first ");
+  tick(12_000);
   dictation.toggle(3);
   assert.equal(dictation.state.phase, "transcribing");
+  // The recording's length stays shown while transcribing.
+  assert.equal(dictation.state.elapsed, 12_000);
   assert.ok(log.timers[0].cleared);
   assert.equal(log.streams[0].live, false, "the microphone goes off when the recording stops");
   await settle();
