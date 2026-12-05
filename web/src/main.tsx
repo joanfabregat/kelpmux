@@ -2689,7 +2689,7 @@ function App() {
       : !uploadLimits
         ? "The terminal server did not announce its upload limits."
         : null;
-  /** The bridge's dictation operations (API minor 14), when offered. */
+  /** The bridge's dictation operations (API minor 13), when offered. */
   const dictationRpc =
     online && operations.has("dictation")
       ? (method: string, params?: any) =>

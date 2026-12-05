@@ -53,7 +53,7 @@ const STATUS_REFRESH_MS = 60_000;
 
 /**
  * Dictation for this window. `rpc` is null when the bridge does not offer
- * dictation (API minor 14) or the connection is down; the status is asked
+ * dictation (API minor 13) or the connection is down; the status is asked
  * for again whenever `revision` (the user configuration's) changes, every
  * minute, and on `refresh`. `upload` sends a clip with the stream's upload
  * requests and resolves with its path on the server; `paste` pastes into a
